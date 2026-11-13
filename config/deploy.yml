@@ -1,0 +1,56 @@
+# Kamal deploy config for vUpload. Internal only: no public hostname.
+#
+# The database, bucket, and scoped Spaces key are in the crowder-cloud repo
+# (docs/vupload.md). There is no kamal-proxy route. The container joins the
+# droplet's `kamal` Docker network with the alias `vupload`, and apps call
+# http://vupload:8080. Nothing on the internet can reach it.
+#
+#   kamal deploy
+#
+# The image is built on the droplet (builder.remote): it's amd64, and the
+# laptops that deploy are arm64.
+service: vupload
+# Kamal prefixes registry.server, so no ghcr.io/ here.
+image: crowdersoup/vupload
+
+servers:
+  web:
+    hosts:
+      - 64.23.247.60
+    # No proxy: there's no host to route. Kamal waits for the image's Docker
+    # HEALTHCHECK (`vupload healthcheck`) before stopping the old container.
+    proxy: false
+    options:
+      network-alias: vupload
+      memory: 128m
+
+builder:
+  arch: amd64
+  remote: ssh://deploy@64.23.247.60
+
+registry:
+  server: ghcr.io
+  username: crowdersoup
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+ssh:
+  user: deploy
+  keys:
+    - ~/.ssh/crowder-cloud
+
+env:
+  clear:
+    LISTEN_ADDR: ":8080"
+    SPACES_BUCKET: crowdersoup-vupload
+    SPACES_ENDPOINT: https://sfo3.digitaloceanspaces.com
+    SPACES_REGION: sfo3
+  secret:
+    # postgres://vupload:<url-encoded pw>@<cluster>:25060/vupload?sslmode=require
+    - DATABASE_URL
+    # crowder-cloud: terraform output -raw vupload_spaces_access_key / _secret_key
+    - SPACES_ACCESS_KEY_ID
+    - SPACES_SECRET_ACCESS_KEY
+
+# A deploy keeps 2 old images, not Kamal's default 5; the droplet is small.
+retain_containers: 2
