@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   GO_VERSION: 1.27.4
@@ -39,7 +40,7 @@ jobs:
   deploy:
     # After a merge to main, once the tests pass.
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: docker
     env:
       KAMAL_VERSION: 2.12.0
