@@ -77,9 +77,11 @@ Put a new key in the app's secrets (vTodo: `VUPLOAD_APP_KEY`) and redeploy it.
 
 ## Deploy
 
-Merging to `main` runs the tests, then `kamal deploy` from Forgejo Actions.
-Migrations run when the server starts. Repository secrets:
-`KAMAL_REGISTRY_PASSWORD`, `CROWDER_CLOUD_SSH_KEY`, `DATABASE_URL`,
+Merging to `main` runs the tests, then `kamal deploy` from Forgejo Actions
+(also runnable by hand from the Actions tab). Migrations run when the server
+starts. Images go to Forgejo's own registry,
+`git.crowdersoup.com/crowdersoup/vupload`. Repository secrets:
+`KAMAL_REGISTRY_PASSWORD` (a Forgejo token with package read/write), `CROWDER_CLOUD_SSH_KEY`, `DATABASE_URL`,
 `SPACES_ACCESS_KEY_ID`, `SPACES_SECRET_ACCESS_KEY`. For a laptop deploy, copy
 `.kamal/secrets.example` to `.kamal/secrets`.
 
