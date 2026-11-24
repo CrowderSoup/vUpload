@@ -29,6 +29,7 @@ import (
 	"git.crowdersoup.com/CrowderSoup/vupload/internal/blob"
 	"git.crowdersoup.com/CrowderSoup/vupload/internal/db"
 	"git.crowdersoup.com/CrowderSoup/vupload/internal/filetype"
+	"git.crowdersoup.com/CrowderSoup/vupload/internal/telemetry"
 )
 
 // Presets are the agreed allowlists, so registering an app doesn't mean
@@ -116,7 +117,14 @@ func serve(ctx context.Context, log *slog.Logger) error {
 		if err := d.Migrate(ctx); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
-		s := &api.Server{DB: d, Blob: storeFromEnv(), Log: log}
+		telemetry.Start(log)
+		defer telemetry.Flush()
+		s := &api.Server{
+			DB:             d,
+			Blob:           telemetry.Store(storeFromEnv()),
+			Log:            log,
+			SweepHeartbeat: os.Getenv("HEARTBEAT_SWEEP_URL"),
+		}
 		go s.RunSweeper(ctx, 15*time.Minute)
 
 		addr := env("LISTEN_ADDR", ":8080")

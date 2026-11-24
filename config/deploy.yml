@@ -46,12 +46,24 @@ env:
     SPACES_BUCKET: crowdersoup-vupload
     SPACES_ENDPOINT: https://sfo3.digitaloceanspaces.com
     SPACES_REGION: sfo3
+    # GlitchTip and Pyroscope (internal/telemetry). Each is off while its
+    # secret below is empty. The release is the deployed commit.
+    SENTRY_ENVIRONMENT: production
+    SENTRY_RELEASE: vupload@<%= `git rev-parse --short=12 HEAD`.strip %>
+    PYROSCOPE_SERVER: https://errors.crowder.cloud/pyroscope
   secret:
     # postgres://vupload:<url-encoded pw>@<cluster>:25060/vupload?sslmode=require
     - DATABASE_URL
     # crowder-cloud: terraform output -raw vupload_spaces_access_key / _secret_key
     - SPACES_ACCESS_KEY_ID
     - SPACES_SECRET_ACCESS_KEY
+    # GlitchTip DSN for the "vupload" project (errors.crowder.cloud)
+    - SENTRY_DSN
+    # Basic auth for Pyroscope's ingest (~/.config/pyroscope-ingest.txt on
+    # the home server)
+    - PYROSCOPE_PASSWORD
+    # The GlitchTip heartbeat monitor the sweeper pings after each run
+    - HEARTBEAT_SWEEP_URL
 
 # A deploy keeps 2 old images, not Kamal's default 5; the droplet is small.
 retain_containers: 2

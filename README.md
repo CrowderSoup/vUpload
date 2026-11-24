@@ -85,6 +85,13 @@ starts. Images go to Forgejo's own registry,
 `SPACES_ACCESS_KEY_ID`, `SPACES_SECRET_ACCESS_KEY`. For a laptop deploy, copy
 `.kamal/secrets.example` to `.kamal/secrets`.
 
+Optional secrets, each switching on one part of `internal/telemetry`:
+`SENTRY_DSN` (GlitchTip project `vupload`: errors, and a trace per request
+with its queries and storage calls), `PYROSCOPE_PASSWORD` (CPU, allocation
+and goroutine profiles at `pyroscope.home`, labelled by route), and
+`HEARTBEAT_SWEEP_URL` (a GlitchTip heartbeat monitor the sweeper pings every
+15 minutes; it alerts when the pings stop).
+
 Without kamal-proxy, a deploy starts the new container, waits for its Docker
 HEALTHCHECK, then stops the old one. Callers should retry a failed call once.
 
