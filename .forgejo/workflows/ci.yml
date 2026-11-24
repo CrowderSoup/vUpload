@@ -55,6 +55,10 @@ jobs:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       SPACES_ACCESS_KEY_ID: ${{ secrets.SPACES_ACCESS_KEY_ID }}
       SPACES_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
+      # Optional: each empty one switches its part of internal/telemetry off.
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      PYROSCOPE_PASSWORD: ${{ secrets.PYROSCOPE_PASSWORD }}
+      HEARTBEAT_SWEEP_URL: ${{ secrets.HEARTBEAT_SWEEP_URL }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Kamal and the Docker CLI
@@ -95,6 +99,9 @@ jobs:
           DATABASE_URL=$DATABASE_URL
           SPACES_ACCESS_KEY_ID=$SPACES_ACCESS_KEY_ID
           SPACES_SECRET_ACCESS_KEY=$SPACES_SECRET_ACCESS_KEY
+          SENTRY_DSN=$SENTRY_DSN
+          PYROSCOPE_PASSWORD=$PYROSCOPE_PASSWORD
+          HEARTBEAT_SWEEP_URL=$HEARTBEAT_SWEEP_URL
           SECRETS
       # Migrations run on boot (vupload serve).
       - name: Deploy

@@ -22,6 +22,7 @@ import (
 	"git.crowdersoup.com/CrowderSoup/vupload/internal/blob"
 	"git.crowdersoup.com/CrowderSoup/vupload/internal/db"
 	"git.crowdersoup.com/CrowderSoup/vupload/internal/filetype"
+	"git.crowdersoup.com/CrowderSoup/vupload/internal/telemetry"
 )
 
 const (
@@ -37,9 +38,12 @@ type Server struct {
 	DB   *db.DB
 	Blob blob.Store
 	Log  *slog.Logger
+	// SweepHeartbeat is a GlitchTip heartbeat monitor's URL, pinged after
+	// each sweep that succeeds. Empty: no ping.
+	SweepHeartbeat string
 }
 
-// Handler returns the routes, wrapped in request logging.
+// Handler returns the routes, wrapped in request logging and tracing.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
@@ -53,7 +57,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint")
 	})
-	return s.logRequests(mux)
+	return s.logRequests(telemetry.Middleware(mux, mux))
 }
 
 type ctxKey struct{}
@@ -390,8 +394,12 @@ func (s *Server) RunSweeper(ctx context.Context, every time.Duration) {
 		n, err := s.Sweep(ctx)
 		if err != nil && ctx.Err() == nil {
 			s.Log.Error("sweep failed", "err", err, "removed", n)
-		} else if n > 0 {
-			s.Log.Info("swept abandoned uploads", "removed", n)
+			telemetry.CaptureError(ctx, err)
+		} else if err == nil {
+			if n > 0 {
+				s.Log.Info("swept abandoned uploads", "removed", n)
+			}
+			telemetry.Heartbeat(ctx, s.Log, s.SweepHeartbeat)
 		}
 		select {
 		case <-ctx.Done():
@@ -504,6 +512,7 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 
 func (s *Server) internal(w http.ResponseWriter, r *http.Request, err error) {
 	s.Log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	telemetry.CaptureError(r.Context(), err)
 	writeError(w, http.StatusInternalServerError, "internal", "internal error")
 }
 

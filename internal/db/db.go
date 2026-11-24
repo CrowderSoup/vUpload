@@ -17,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"git.crowdersoup.com/CrowderSoup/vupload/internal/telemetry"
 )
 
 var (
@@ -38,6 +40,8 @@ func Open(ctx context.Context, url string) (*DB, error) {
 		return nil, err
 	}
 	cfg.MaxConns = 8
+	// A span per query in the request's GlitchTip trace (none outside one).
+	cfg.ConnConfig.Tracer = telemetry.QueryTracer{}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
