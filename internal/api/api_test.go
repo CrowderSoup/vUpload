@@ -42,7 +42,7 @@ func setup(t *testing.T) *env {
 		t.Skip("DATABASE_URL not set")
 	}
 	ctx := context.Background()
-	d, err := db.Open(ctx, url)
+	d, err := db.Open(ctx, url, db.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
