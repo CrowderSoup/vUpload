@@ -94,7 +94,22 @@ func mustEnv(k string) string {
 }
 
 func withDB(ctx context.Context, fn func(*db.DB) error) error {
-	d, err := db.Open(ctx, mustEnv("DATABASE_URL"))
+	opts := db.Options{}
+	if p := os.Getenv("DATABASE_PORT"); p != "" {
+		port, err := strconv.ParseUint(p, 10, 16)
+		if err != nil {
+			return fmt.Errorf("DATABASE_PORT: %w", err)
+		}
+		opts.Port = uint16(port)
+	}
+	if v := os.Getenv("PGBOUNCER"); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("PGBOUNCER: %w", err)
+		}
+		opts.PgBouncer = &on
+	}
+	d, err := db.Open(ctx, mustEnv("DATABASE_URL"), opts)
 	if err != nil {
 		return err
 	}

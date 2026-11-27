@@ -43,6 +43,10 @@ ssh:
 env:
   clear:
     LISTEN_ADDR: ":8080"
+    # Through DigitalOcean's PgBouncer pool: DATABASE_URL's server and login on
+    # port 25061 (internal/db, and crowder-cloud's docs/database-users.md).
+    # Migrations still connect directly (25060). Remove it to go direct again.
+    DATABASE_PORT: "25061"
     SPACES_BUCKET: crowdersoup-vupload
     SPACES_ENDPOINT: https://sfo3.digitaloceanspaces.com
     SPACES_REGION: sfo3

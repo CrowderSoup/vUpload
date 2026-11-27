@@ -31,17 +31,55 @@ var (
 var migrations embed.FS
 
 // DB wraps the pool.
-type DB struct{ Pool *pgxpool.Pool }
+type DB struct {
+	Pool *pgxpool.Pool
+	// direct is the same server and login without the PgBouncer pool, for
+	// what needs a session of its own (Migrate's advisory lock).
+	direct *pgx.ConnConfig
+}
+
+// Options moves the connection onto DigitalOcean's PgBouncer pool.
+type Options struct {
+	// Port replaces the URL's port: 25061 is the pool, named after its
+	// database, with the same login (crowder-cloud's docs/database-users.md).
+	Port uint16
+	// PgBouncer turns off what transaction mode can't carry between
+	// transactions: named prepared statements. Defaults to Port == 25061.
+	PgBouncer *bool
+}
 
 // Open connects and checks the connection.
-func Open(ctx context.Context, url string) (*DB, error) {
+func Open(ctx context.Context, url string, opts Options) (*DB, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, err
 	}
-	cfg.MaxConns = 8
+	direct := cfg.ConnConfig.Copy()
+	if opts.Port != 0 {
+		cfg.ConnConfig.Port = opts.Port
+	}
+	pgbouncer := cfg.ConnConfig.Port == 25061
+	if opts.PgBouncer != nil {
+		pgbouncer = *opts.PgBouncer
+	}
+	if pgbouncer {
+		// Exec sends each query unnamed, describe and execute in one round
+		// trip, so PgBouncer can't split them across server connections.
+		cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+		if direct.Port == 25061 {
+			direct.Port = 25060
+		}
+	}
+	// The managed cluster has about 22 connections for every app on it, and
+	// vUpload is light traffic. Hold few, and give idle ones back quickly so a
+	// burst here can't starve the other apps. pool_max_conns in the URL wins.
+	if !strings.Contains(url, "pool_max_conns") {
+		cfg.MaxConns = 3
+	}
+	cfg.MinConns = 0
 	// A span per query in the request's GlitchTip trace (none outside one).
 	cfg.ConnConfig.Tracer = telemetry.QueryTracer{}
+	cfg.MaxConnIdleTime = 2 * time.Minute
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -50,7 +88,7 @@ func Open(ctx context.Context, url string) (*DB, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &DB{Pool: pool}, nil
+	return &DB{Pool: pool, direct: direct}, nil
 }
 
 func (d *DB) Close() { d.Pool.Close() }
@@ -59,13 +97,15 @@ func (d *DB) Close() { d.Pool.Close() }
 // deploy don't migrate at once.
 const migrateLock = 7_461_002
 
-// Migrate applies every embedded migration that hasn't run yet.
+// Migrate applies every embedded migration that hasn't run yet. It runs on a
+// direct connection of its own: the advisory lock belongs to a session, which
+// PgBouncer's transaction mode doesn't keep.
 func (d *DB) Migrate(ctx context.Context) error {
-	conn, err := d.Pool.Acquire(ctx)
+	conn, err := pgx.ConnectConfig(ctx, d.direct)
 	if err != nil {
 		return err
 	}
-	defer conn.Release()
+	defer conn.Close(context.WithoutCancel(ctx))
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrateLock); err != nil {
 		return err
 	}
