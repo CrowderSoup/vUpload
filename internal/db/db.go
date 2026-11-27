@@ -39,7 +39,14 @@ func Open(ctx context.Context, url string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.MaxConns = 8
+	// The managed cluster has about 22 connections for every app on it, and
+	// vUpload is light traffic. Hold few, and give idle ones back quickly so a
+	// burst here can't starve the other apps. pool_max_conns in the URL wins.
+	if !strings.Contains(url, "pool_max_conns") {
+		cfg.MaxConns = 3
+	}
+	cfg.MinConns = 0
+	cfg.MaxConnIdleTime = 2 * time.Minute
 	// A span per query in the request's GlitchTip trace (none outside one).
 	cfg.ConnConfig.Tracer = telemetry.QueryTracer{}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
