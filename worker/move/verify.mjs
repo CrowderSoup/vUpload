@@ -3,11 +3,12 @@
 // the apps sequence, and every object by key, size, content type and sha256 (Spaces vs R2).
 // Exits non-zero and refuses if anything is missing, extra or different.
 // Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/verify.mjs --sqlite FILE | --d1-id ID
-import { die, openD1, readArgs, readExport, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
+import { die, openD1, readArgs, readExport, refuseIfOpened, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
 
 const { flags } = readArgs();
 const pg = readExport();
 const d1 = await openD1(flags);
+refuseIfOpened(d1);
 const problems = [];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 try {

@@ -84,6 +84,7 @@ def main():
         # can use the same persisted state without two Miniflares writing at once.
         state = work + "/state"
         w0 = Worker(state, bucket="vupload-r2"); w0.stop()
+        d1_state = d1_sqlite(state)
         s3 = S3Standin(["crowdersoup-vupload", "vupload-r2"], state=state)
         go = GoServer(binary, db_url, s3.endpoint, "crowdersoup-vupload")
 
@@ -132,7 +133,8 @@ def main():
         copy_env = {"SPACES_ENDPOINT": s3.endpoint, "SPACES_REGION": "auto", "SPACES_ACCESS_KEY_ID": ACCESS,
                     "SPACES_SECRET_ACCESS_KEY": SECRET, "SPACES_BUCKET": "crowdersoup-vupload",
                     "R2_ENDPOINT": s3.endpoint, "R2_REGION": "auto", "R2_ACCESS_KEY_ID": ACCESS,
-                    "R2_SECRET_ACCESS_KEY": SECRET, "R2_BUCKET": "vupload-r2", "TZ": "UTC"}
+                    "R2_SECRET_ACCESS_KEY": SECRET, "R2_BUCKET": "vupload-r2", "TZ": "UTC",
+                    "VUPLOAD_D1_SQLITE": d1_state}
         # Interrupted first bulk copy while the old app runs.
         env1 = dict(os.environ, **copy_env)
         p = subprocess.Popen(["node", "move/copy.mjs"], cwd=WORKER, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -146,11 +148,11 @@ def main():
         if p.poll() is None:
             os.killpg(p.pid, signal.SIGKILL); p.wait()
         ok("first copy can be interrupted mid-run", 0 < got < total_objects and p.returncode != 0, (got, total_objects, p.poll()))
-        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2")
+        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2", {"VUPLOAD_D1_SQLITE": d1_state})
         ok("restarted copy skips already-copied objects and fills the rest", r.returncode == 0 and "Copied " in r.stdout and f"source objects={total_objects}" in r.stdout and "Copied 0" not in r.stdout, (r.stdout, r.stderr))
         copied_now = int(s3_node('import {targetStore} from "./move/lib.mjs"; console.log((await targetStore().list()).length)', s3, "vupload-r2"))
         ok("all source objects reached target after restart", copied_now == total_objects, (copied_now, total_objects))
-        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2")
+        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2", {"VUPLOAD_D1_SQLITE": d1_state})
         ok("copy rerun is a no-op (only copies what's missing)", r.returncode == 0 and r.stdout.startswith(f"Copied 0, skipped {total_objects}, pruned 0"), r.stdout)
         r = run_tool("load.mjs", [exp1_path, "--sqlite", d1_sqlite(state)], db_url, s3, "vupload-r2")
         ok("first loader pass loads and verifies all rows/sequence in D1", r.returncode == 0 and "Loaded and verified 2 apps and 29 files" in r.stdout, (r.stdout, r.stderr))
@@ -167,10 +169,10 @@ def main():
         ok("second export after old app stopped reflects late add/delete/complete",
            any(f["id"] == late for f in exp2["files"]) and all(f["id"] != files[0] for f in exp2["files"])
            and any(f["id"] == pending_up and f["status"] == "ready" for f in exp2["files"]), len(exp2["files"]))
-        r = run_tool("copy.mjs", ["--prune"], db_url, s3, "vupload-r2")
+        r = run_tool("copy.mjs", ["--prune"], db_url, s3, "vupload-r2", {"VUPLOAD_D1_SQLITE": d1_state})
         ok("second copy pass copies late object and prunes deleted object",
            r.returncode == 0 and r.stdout.startswith(f"Copied 1, skipped {total_objects - 1}, pruned 1"), (r.stdout, r.stderr))
-        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2")
+        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2", {"VUPLOAD_D1_SQLITE": d1_state})
         ok("second pass leaves nothing missing and no-op", r.returncode == 0 and r.stdout.startswith(f"Copied 0, skipped {total_objects}, pruned 0"), r.stdout)
         r = run_tool("load.mjs", [exp2_path, "--sqlite", d1_sqlite(state)], db_url, s3, "vupload-r2")
         ok("second loader pass updates D1 rows and sequence repeatably", r.returncode == 0 and "Loaded and verified 2 apps and 29 files" in r.stdout, (r.stdout, r.stderr))
@@ -213,7 +215,7 @@ def main():
         # missing target object
         target_edit(f'await targetStore().delete({json.dumps(sample_key)})')
         rn = verify(); ok("verify refuses missing target object", rn.returncode != 0 and "missing object" in rn.stderr, rn.stderr[:200])
-        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2"); assert r.returncode == 0 and r.stdout.startswith("Copied 1,"), r.stdout
+        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2", {"VUPLOAD_D1_SQLITE": d1_state}); assert r.returncode == 0 and r.stdout.startswith("Copied 1,"), r.stdout
         # wrong content-type
         data = __import__("base64").b64decode(src_obj)
         target_edit(f'await targetStore().put({json.dumps(sample_key)}, Buffer.from({json.dumps(src_obj)}, "base64"), "application/octet-stream")')
@@ -223,7 +225,7 @@ def main():
         target_edit(f'await targetStore().put({json.dumps(sample_key)}, Buffer.from({json.dumps(__import__("base64").b64encode(bytes(bad)).decode())}, "base64"), "image/png")')
         rn = verify(); ok("verify refuses target object with different sha256", rn.returncode != 0 and "sha256" in rn.stderr, rn.stderr[:200])
         # restore via copy (ETag differs, recopy), then verify passes
-        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2"); assert r.returncode == 0 and r.stdout.startswith("Copied 1,"), r.stdout
+        r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2", {"VUPLOAD_D1_SQLITE": d1_state}); assert r.returncode == 0 and r.stdout.startswith("Copied 1,"), r.stdout
         # extra source object -> missing target
         source_edit('await sourceStore().put("vtodo/source-only", Buffer.from("src"), "text/plain")')
         rn = verify(); ok("verify refuses missing target object for extra source (both directions)", rn.returncode != 0 and "missing object vtodo/source-only" in rn.stderr, rn.stderr[:200])
@@ -236,6 +238,13 @@ def main():
             chosen = next(f for f in exp2["files"] if f["status"] == "ready")
             r = w.request("GET", f"/v1/files/{chosen['id']}", headers={"authorization": "Bearer " + keys["vtodo"]})
             ok("old Go app key works on the Blood Worker after the move", r.status == 200 and r.json["filename"] == chosen["filename"], (r.status, r.body[:200]))
+            # Once the new Worker has served an app request, the move/load tools refuse with no force option.
+            r = run_tool("load.mjs", [exp2_path, "--sqlite", d1p], db_url, s3, "vupload-r2")
+            ok("loader refuses once the new app has been opened for use", r.returncode != 0 and "opened for use" in r.stderr, (r.returncode, r.stderr[:240]))
+            r = run_tool("copy.mjs", ["--sqlite", d1p], db_url, s3, "vupload-r2")
+            ok("copy refuses once the new app has been opened for use", r.returncode != 0 and "opened for use" in r.stderr, (r.returncode, r.stderr[:240]))
+            r = run_tool("verify.mjs", ["--sqlite", d1p], db_url, s3, "vupload-r2")
+            ok("verify refuses once the new app has been opened for use", r.returncode != 0 and "opened for use" in r.stderr, (r.returncode, r.stderr[:240]))
         finally:
             w.stop()
         # The apps sequence continues at 5 (last_value 4), not at MAX(id)+1 = 3.

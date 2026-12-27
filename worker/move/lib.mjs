@@ -137,6 +137,16 @@ export function openD1(flags) {
 	die("set VUPLOAD_D1_SQLITE (local D1 sqlite file) or VUPLOAD_D1_ID (remote D1 id)");
 }
 
+export function refuseIfOpened(d1) {
+	let rows;
+	try {
+		rows = d1.query("SELECT opened_at FROM move_guard WHERE id = 1 LIMIT 1");
+	} catch (e) {
+		die("cannot read move_guard (apply the Worker's migrations before moving): " + (e?.message ?? e));
+	}
+	if (rows.length > 0) die(`the new vUpload has been opened for use at ${rows[0].opened_at}; refusing to move or load again`);
+}
+
 export function sha256Hex(data) {
 	return createHash("sha256").update(data).digest("hex");
 }

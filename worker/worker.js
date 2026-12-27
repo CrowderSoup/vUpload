@@ -5,6 +5,7 @@ import app from "./build/worker.js";
 import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
 
 let envSingleton = null;
+let moveMarked = false;
 const counters = { r2Read: 0, r2Head: 0, r2DeleteCalls: 0, r2DeleteKeys: 0, d1Statements: 0 };
 const gates = new Map();
 const faults = new Map();
@@ -288,6 +289,13 @@ function cleanHeaders(headers) {
 	return h;
 }
 
+async function markOpened(env) {
+	if (moveMarked) return;
+	if (!env.DB) return;
+	await env.DB.prepare("INSERT OR IGNORE INTO move_guard (id, opened_at) VALUES (1, ?)").bind(new Date().toISOString()).run();
+	moveMarked = true;
+}
+
 async function handle(request, env, ctx) {
 	envSingleton = env;
 	const hooks = String(env.VUP_TEST_HOOKS ?? "") === "1";
@@ -305,6 +313,7 @@ async function handle(request, env, ctx) {
 	}
 	let response;
 	try {
+		if (url.pathname.startsWith("/v1/")) await markOpened(env);
 		const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
 		const appEnv = hooks ? instrumentEnv(env) : env;
 		response = await app.fetch(new Request(url, { method: request.method, headers, body }), appEnv, ctx);

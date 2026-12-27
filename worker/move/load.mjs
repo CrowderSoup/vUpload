@@ -2,7 +2,7 @@
 // Load a Postgres export into D1 in repeatable batches, then verify every row and the apps sequence.
 // Usage: node worker/move/load.mjs <export.json> --sqlite <file> | --d1-id <id>
 import { readFileSync } from "node:fs";
-import { batchInsertSql, batches, die, openD1, readArgs, sqlQuote } from "./lib.mjs";
+import { batchInsertSql, batches, die, openD1, readArgs, refuseIfOpened, sqlQuote } from "./lib.mjs";
 
 const { positional, flags } = readArgs();
 if (positional.length !== 1) die("usage: load.mjs <export.json> [--sqlite FILE | --d1-id ID]");
@@ -41,6 +41,7 @@ for (const f of data.files) {
 if (expectedSeq < maxAppId) bad(`apps sequence next value ${expectedSeq + 1} is lower than max app id ${maxAppId}; refusing`);
 
 const d1 = await openD1(flags);
+refuseIfOpened(d1);
 const normalize = (v) => (typeof v === "string" ? JSON.parse(v) : v);
 function readD1() {
 	const apps = d1.query("SELECT id, name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at FROM apps ORDER BY id").map((r) => ({

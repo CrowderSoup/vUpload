@@ -2,14 +2,17 @@
 // Copy vUpload objects from Spaces (source S3) to R2 (target S3) with the same keys,
 // content types and bytes. Restartable: existing matching objects are skipped. Pass --prune
 // on the short second pass to remove target keys that are no longer in the source.
-// Usage: [SPACES_* R2_*] node worker/move/copy.mjs [--prune]
-import { die, readArgs, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
+// Usage: [SPACES_* R2_* VUPLOAD_D1_ID|VUPLOAD_D1_SQLITE] node worker/move/copy.mjs [--prune]
+import { die, openD1, readArgs, refuseIfOpened, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
 
 const { flags } = readArgs();
 const prune = flags.prune === true;
 const pauseMs = Math.max(0, Number(process.env.MOVE_COPY_PAUSE_MS || 0));
 const source = sourceStore();
 const target = targetStore();
+const d1 = await openD1(flags);
+try {
+refuseIfOpened(d1);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const sourceEntries = await source.list();
@@ -40,3 +43,6 @@ if (prune) {
 	}
 }
 console.log(`Copied ${copied}, skipped ${skipped}, pruned ${pruned}; source objects=${sourceEntries.length}`);
+} finally {
+	d1.close();
+}
