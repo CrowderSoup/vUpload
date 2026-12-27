@@ -227,3 +227,56 @@ def put_presigned(url, data, content_type):
     c.request("PUT", u.path + ("?" + u.query if u.query else ""), body=data, headers={"Host": u.netloc, "Content-Type": content_type})
     r = c.getresponse(); raw = r.read(); st = r.status; hs = r.getheaders(); c.close()
     return SimpleResp(st, hs, raw)
+
+# --- minimal S3 client for test setup (SigV4 header auth, path style) --------------------------
+import hashlib, hmac, urllib.parse
+
+class S3Client:
+    def __init__(self, endpoint, bucket, access=ACCESS, secret=SECRET, region="auto"):
+        self.endpoint = endpoint.rstrip("/"); self.bucket = bucket
+        self.access = access; self.secret = secret; self.region = region
+    def _enc(self, v): return urllib.parse.quote(str(v), safe="-_.~")
+    def _request(self, method, key=None, body=b"", ctype=None, query=None):
+        query = query or {}
+        base = urllib.parse.urlsplit(self.endpoint)
+        path = base.path.rstrip("/") + "/" + self._enc(self.bucket) + (("/" + "/".join(self._enc(s) for s in key.split("/"))) if key is not None else "")
+        now = time.gmtime(); amz_date = time.strftime("%Y%m%dT%H%M%SZ", now); date = amz_date[:8]
+        ph = hashlib.sha256(body).hexdigest()
+        hdrs = {"host": base.netloc, "x-amz-content-sha256": ph, "x-amz-date": amz_date}
+        if ctype: hdrs["content-type"] = ctype
+        names = sorted(hdrs)
+        canon_headers = "".join(f"{k}:{hdrs[k].strip()}\n" for k in names)
+        pairs = sorted((self._enc(k), self._enc(v)) for k, v in query.items())
+        canon_query = "&".join(f"{k}={v}" for k, v in pairs)
+        signed = ";".join(names)
+        canon = "\n".join([method, path, canon_query, canon_headers, signed, ph])
+        scope = f"{date}/{self.region}/s3/aws4_request"
+        sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canon.encode()).hexdigest()])
+        k = hmac.new(("AWS4" + self.secret).encode(), date.encode(), hashlib.sha256).digest()
+        for part in (self.region, "s3", "aws4_request"): k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+        sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+        hdrs["Authorization"] = f"AWS4-HMAC-SHA256 Credential={self.access}/{scope}, SignedHeaders={signed}, Signature={sig}"
+        if method == "HEAD": hdrs["Content-Length"] = "0"
+        target = path + (("?" + "&".join(f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}" for k, v in pairs)) if canon_query else "")
+        c = http.client.HTTPConnection(base.hostname, base.port or (443 if base.scheme == "https" else 80), timeout=30)
+        c.request(method, target, body=body if method not in ("GET", "HEAD") else None, headers=hdrs)
+        r = c.getresponse(); raw = r.read() if method != "HEAD" else b""; st = r.status; hs = r.getheaders(); c.close()
+        return SimpleResp(st, hs, raw)
+    def put(self, key, data, ctype): return self._request("PUT", key, data, ctype)
+    def get(self, key): return self._request("GET", key)
+    def head(self, key): return self._request("HEAD", key)
+    def delete(self, key): return self._request("DELETE", key)
+    def list(self):
+        keys = []; token = None
+        while True:
+            q = {"list-type": "2"}
+            if token: q["continuation-token"] = token
+            r = self._request("GET", None, query=q)
+            if r.status != 200: raise RuntimeError(f"list {self.bucket}: {r.status} {r.body[:200]}")
+            import re
+            keys += [k.replace("&amp;", "&") for k in re.findall(r"<Key>(.*?)</Key>", r.body)]
+            if "<IsTruncated>true</IsTruncated>" not in r.body: break
+            m = re.search(r"<NextContinuationToken>(.*?)</NextContinuationToken>", r.body)
+            token = m.group(1) if m else None
+            if not token: break
+        return keys

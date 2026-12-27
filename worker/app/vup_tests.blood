@@ -40,6 +40,11 @@ test "known types list matches Go" {
 test "owner and timestamp helpers" {
     assert valid_owner("workspace:12") && valid_owner("a.b_c@d-e")
     assert !valid_owner("") && !valid_owner("a/b") && !valid_owner("a".repeat(201))
-    assert iso_z(0) == "1970-01-01T00:00:00Z"
-    assert iso_z(86400 + 3661) == "1970-01-02T01:01:01Z"
+    assert json_ts_us(0) == "1970-01-01T00:00:00Z"
+    assert json_ts_us(86400 * 1000000 + 3661 * 1000000 + 123000) == "1970-01-02T01:01:01.123Z"
+    assert json_ts_us(1) == "1970-01-01T00:00:00.000001Z"
+    assert iso_us_fixed(123456) == "1970-01-01T00:00:00.123456Z"
+    assert parse_ts_us("2026-01-02T03:04:05.120000Z") == .Some(1767323045120000)
+    assert json_ts_stored("2026-01-02T03:04:05.120000Z") == "2026-01-02T03:04:05.12Z"
+    assert json_ts_stored("2026-01-02T03:04:05.000000Z") == "2026-01-02T03:04:05Z"
 }

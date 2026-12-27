@@ -27,6 +27,34 @@ pub struct FileRow {
     pub completed_at: str = ""
 }
 
+
+pub struct JObj { priv out: str }
+
+pub fn jquote(s: str) -> str {
+    let q = vsuite.quoted(s)
+    let out: str = ""
+    for c: u32 in q.chars() {
+        if c == 60u32 { out.push("\\u003c") }
+        else if c == 62u32 { out.push("\\u003e") }
+        else if c == 38u32 { out.push("\\u0026") }
+        else if c == 0x2028u32 { out.push("\\u2028") }
+        else if c == 0x2029u32 { out.push("\\u2029") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+pub fn JObj.new() -> JObj { JObj { out: "{" } }
+pub fn JObj.raw(mut o: JObj, key: str, json: str) {
+    if o.out.len() > 1 { o.out.push(",") }
+    o.out.push("${jquote(key)}:$json")
+}
+pub fn JObj.text(mut o: JObj, key: str, value: str) { o.raw(key, jquote(value)) }
+pub fn JObj.maybe(mut o: JObj, key: str, value: str) { o.raw(key, if value.len() > 0 { jquote(value) } else { "null" }) }
+pub fn JObj.int(mut o: JObj, key: str, value: i64) { o.raw(key, "$value") }
+pub fn JObj.bool(mut o: JObj, key: str, value: bool) { o.raw(key, if value { "true" } else { "false" }) }
+pub fn JObj.done(o: JObj) -> str { "${o.out}}" }
+
 pub fn json_response(status: u16, body: str) -> artery.Response {
     let res = artery.Response.text(status, "${body}\n")
     res.headers.set("content-type", "application/json")
@@ -35,8 +63,8 @@ pub fn json_response(status: u16, body: str) -> artery.Response {
 }
 
 pub fn err_response(status: u16, code: str, message: str) -> artery.Response {
-    let o = vsuite.Obj.new()
-    let e = vsuite.Obj.new()
+    let o = JObj.new()
+    let e = JObj.new()
     e.text("code", code)
     e.text("message", message)
     o.raw("error", e.done())
@@ -49,14 +77,6 @@ pub fn no_content() -> artery.Response {
 
 fn iso_pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
-/// UTC RFC3339 seconds: 2026-12-26T21:04:05Z
-pub fn iso_z(at: i64) -> str {
-    let day = floor_div(at, 86400)
-    let sod: i64 = at - day * 86400
-    let d = std.time.civil_from_days(day)
-    "${std.time.format_date(d)}T${iso_pad2(sod / 3600)}:${iso_pad2((sod % 3600) / 60)}:${iso_pad2(sod % 60)}Z"
-}
-
 fn floor_div(a: i64, b: i64) -> i64 {
     let q: i64 = a / b
     let r: i64 = a % b
@@ -68,17 +88,89 @@ fn mk_date_opt(y: i64, mo: i64, da: i64) -> Option<std.time.Date> {
     try { .Some(std.time.date(y.to_i32(), std.time.Month(mo.to_u8()), std.time.Day(da.to_u8()))?) } catch { std.Malformed { .. } => .None }
 }
 
-fn parse_iso_seconds(s: str) -> i64 {
-    // Parses YYYY-MM-DDTHH:MM:SSZ as UTC.
-    if s.len() < 20 { return 0 }
-    let y: i64 = (try std.num.parse_i64(s[0..4].clone())).ok() ?? 1970
-    let mo: i64 = (try std.num.parse_i64(s[5..7].clone())).ok() ?? 1
-    let da: i64 = (try std.num.parse_i64(s[8..10].clone())).ok() ?? 1
-    let h: i64 = (try std.num.parse_i64(s[11..13].clone())).ok() ?? 0
-    let mi: i64 = (try std.num.parse_i64(s[14..16].clone())).ok() ?? 0
-    let se: i64 = (try std.num.parse_i64(s[17..19].clone())).ok() ?? 0
-    let .Some(d) = mk_date_opt(y, mo, da) else { return 0 }
-    std.time.days_from_civil(d) * 86400 + h * 3600 + mi * 60 + se
+fn base_seconds(at_sec: i64) -> str {
+    let day = floor_div(at_sec, 86400)
+    let sod: i64 = at_sec - day * 86400
+    let d = std.time.civil_from_days(day)
+    "${std.time.format_date(d)}T${iso_pad2(sod / 3600)}:${iso_pad2((sod % 3600) / 60)}:${iso_pad2(sod % 60)}"
+}
+
+fn frac6(us: i64) -> str {
+    // 0..999999 as six digits
+    let n = us
+    let out: str = ""
+    let div: i64 = 100000
+    while div > 0 {
+        let d: i64 = n / div
+        out.push("$d")
+        n = n % div
+        div = div / 10
+    }
+    out
+}
+
+/// Go time.Time JSON (RFC3339Nano, UTC): fractions trimmed of trailing zeroes and omitted when zero.
+pub fn json_ts_us(at_us: i64) -> str {
+    let sec = floor_div(at_us, 1000000)
+    let us: i64 = at_us - sec * 1000000
+    let base = base_seconds(sec)
+    if us == 0 { return "${base}Z" }
+    let f = frac6(us)
+    let end: u64 = f.len()
+    while end > 0 && f.byte(end - 1) == '0' { end -= 1 }
+    "${base}.${f[0..end]}Z"
+}
+
+/// Timestamp stored in D1: UTC with all six microsecond digits.
+pub fn iso_us_fixed(at_us: i64) -> str {
+    let sec = floor_div(at_us, 1000000)
+    let us: i64 = at_us - sec * 1000000
+    "${base_seconds(sec)}.${frac6(us)}Z"
+}
+
+/// Kept for callers/tests that only have seconds.
+pub fn iso_z(at_sec: i64) -> str { "${base_seconds(at_sec)}Z" }
+
+/// Parse stored UTC timestamps with optional microseconds; None when malformed.
+pub fn parse_ts_us(s: str) -> Option<i64> {
+    if s.len() < 20 { return .None }
+    let y: i64 = (try std.num.parse_i64(s[0..4].clone())).ok() ?? return .None
+    let mo: i64 = (try std.num.parse_i64(s[5..7].clone())).ok() ?? return .None
+    let da: i64 = (try std.num.parse_i64(s[8..10].clone())).ok() ?? return .None
+    let h: i64 = (try std.num.parse_i64(s[11..13].clone())).ok() ?? return .None
+    let mi: i64 = (try std.num.parse_i64(s[14..16].clone())).ok() ?? return .None
+    let se: i64 = (try std.num.parse_i64(s[17..19].clone())).ok() ?? return .None
+    let .Some(d) = mk_date_opt(y, mo, da) else { return .None }
+    let mut_us: i64 = 0
+    if s.len() == 20 {
+        if s.byte(19) != 'Z' { return .None }
+    } else if s.byte(19) == '.' {
+        if s.byte(s.len() - 1) != 'Z' { return .None }
+        let frac_len: u64 = s.len() - 21
+        if frac_len == 0 || frac_len > 6 { return .None }
+        let mut_f: i64 = 0
+        let i: u64 = 0
+        let mut_i: u64 = i
+        while mut_i < frac_len {
+            let c = s.byte(20 + mut_i)
+            if c < '0' || c > '9' { return .None }
+            mut_f = mut_f * 10 + (c - '0').to_i64()
+            mut_i += 1
+        }
+        let mut_pad: u64 = frac_len
+        while mut_pad < 6 { mut_f = mut_f * 10; mut_pad += 1 }
+        mut_us = mut_f
+    } else { return .None }
+    let sec = std.time.days_from_civil(d) * 86400 + h * 3600 + mi * 60 + se
+    .Some(sec * 1000000 + mut_us)
+}
+
+/// Stored timestamp in Go JSON format (null is handled by the caller).
+pub fn json_ts_stored(s: str) -> str {
+    match parse_ts_us(s) {
+        .Some(us) => json_ts_us(us),
+        .None => s.clone(),
+    }
 }
 
 pub fn sha256_hex_str(s: str) -> str needs { artery.Crypto } fails { artery.BindingError } {
@@ -127,15 +219,15 @@ pub fn file_from_row(r: artery.Row) -> FileRow {
 pub const FILE_COLS: str = "f.id, f.app_id, a.name AS app_name, f.owner, f.filename, f.content_type, f.size, f.status, f.created_at, f.completed_at"
 
 pub fn file_json(f: FileRow) -> str {
-    let o = vsuite.Obj.new()
+    let o = JObj.new()
     o.text("id", f.id.clone())
     o.text("owner", f.owner.clone())
     o.text("filename", f.filename.clone())
     o.text("content_type", f.content_type.clone())
     o.int("size", f.size)
     o.text("status", f.status.clone())
-    o.text("created_at", f.created_at.clone())
-    o.maybe("completed_at", f.completed_at.clone())
+    o.text("created_at", json_ts_stored(f.created_at.clone()))
+    if f.completed_at.len() > 0 { o.text("completed_at", json_ts_stored(f.completed_at.clone())) } else { o.raw("completed_at", "null") }
     o.done()
 }
 

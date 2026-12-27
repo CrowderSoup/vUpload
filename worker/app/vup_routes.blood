@@ -1,8 +1,8 @@
 namespace vupload
 
-pub const UPLOAD_TTL_I: i64 = 900
-pub const DOWNLOAD_TTL_I: i64 = 300
-pub const PENDING_TTL_I: i64 = 24 * 3600
+pub const UPLOAD_TTL_US: i64 = 900 * 1000000
+pub const DOWNLOAD_TTL_US: i64 = 300 * 1000000
+pub const PENDING_TTL_US: i64 = 24 * 3600 * 1000000
 
 struct UploadReq {
     pub owner: str = ""
@@ -15,8 +15,11 @@ struct UploadReq {
 fn parse_i64_opt(s: str) -> Option<i64> { (try std.num.parse_i64(s.clone())).ok() }
 
 fn now_of(req: artery.Request) -> i64 needs { artery.RequestData } {
-    if req.header("x-vupload-now") is .Some(v) {
+    if req.header("x-vupload-now-us") is .Some(v) {
         if parse_i64_opt(v) is .Some(n) { return n }
+    }
+    if req.header("x-vupload-now") is .Some(v) {
+        if parse_i64_opt(v) is .Some(n) { return n * 1000000 }
     }
     0
 }
@@ -32,30 +35,118 @@ fn valid_file_id(raw: str) -> Option<str> {
     .Some(t)
 }
 
-fn parse_upload_req(raw: str) -> Result<UploadReq, str> {
-    if raw.len() > 16384 { return .Err("invalid JSON body: request body too large") }
-    let v = match vsuite.parsed(raw) {
-        .Some(x) => x,
-        .None => return .Err("invalid JSON body: malformed JSON"),
+fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+fn hex_digit(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+fn scan_json_string(s: str, start: u64) -> Result<u64, str> {
+    if start >= s.len() || s.byte(start) != '"' { return .Err("invalid character looking for beginning of value") }
+    let i: u64 = start + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { return .Ok(i + 1) }
+        if c == '\\' {
+            i += 1
+            if i >= s.len() { return .Err("unexpected EOF") }
+        }
+        i += 1
     }
-    let .Object { keys, values } = v else { return .Err("invalid JSON body: expected a JSON object") }
+    .Err("unexpected EOF")
+}
+
+fn scan_json_end(s: str, start: u64) -> Result<u64, str> {
+    let mut_i: u64 = start
+    while mut_i < s.len() && is_ws(s.byte(mut_i)) { mut_i += 1 }
+    if mut_i >= s.len() { return .Err("EOF") }
+    let c = s.byte(mut_i)
+    if c == '"' { return scan_json_string(s, mut_i) }
+    if c == '{' || c == '[' {
+        let depth: i64 = 0
+        while mut_i < s.len() {
+            let ch = s.byte(mut_i)
+            if ch == '"' {
+                match scan_json_string(s, mut_i) {
+                    .Ok(next) => { mut_i = next; continue }
+                    .Err(e) => return .Err(e),
+                }
+            }
+            if ch == '{' || ch == '[' { depth += 1 }
+            if ch == '}' || ch == ']' {
+                depth -= 1
+                if depth == 0 { return .Ok(mut_i + 1) }
+                if depth < 0 { return .Err("invalid character looking for beginning of value") }
+            }
+            mut_i += 1
+        }
+        return .Err("unexpected EOF")
+    }
+    let begin: u64 = mut_i
+    while mut_i < s.len() {
+        let ch = s.byte(mut_i)
+        if is_ws(ch) || ch == ',' || ch == '}' || ch == ']' { break }
+        mut_i += 1
+    }
+    if mut_i == begin { return .Err("invalid character looking for beginning of value") }
+    if mut_i >= s.len() { return .Ok(mut_i) }
+    .Ok(mut_i)
+}
+
+fn json_kind(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+fn parse_upload_req(raw: str) -> Result<UploadReq, str> {
+    if raw.len() > 16384 { return .Err("invalid JSON body: http: request body too large") }
+    let end: u64 = match scan_json_end(raw, 0) {
+        .Ok(e) => e,
+        .Err("EOF") => return .Err("invalid JSON body: EOF"),
+        .Err("unexpected EOF") => return .Err("invalid JSON body: unexpected EOF"),
+        .Err(_) => return .Err("invalid JSON body: invalid character looking for beginning of value"),
+    }
+    let body = raw[0..end].clone()
+    let v = match vsuite.parsed(body) {
+        .Some(x) => x,
+        .None => return .Err("invalid JSON body: invalid character looking for beginning of value"),
+    }
+    if v is .Null { return .Ok(UploadReq { owner: "", filename: "", content_type: "", size: 0, has_size: false }) }
+    let .Object { keys, values } = v else {
+        return .Err("invalid JSON body: json: cannot unmarshal ${json_kind(v)} into Go value of type api.uploadRequest")
+    }
     let out = UploadReq { owner: "", filename: "", content_type: "", size: 0, has_size: false }
     for i in 0..keys.len() {
         let key = keys[i].clone()
         let low = vsuite.lower(key.clone())
-        if low == "owner" {
-            if values[i] is .Str { value } { out.owner = value.clone() } else { return .Err("invalid JSON body: owner must be a string") }
-        } else if low == "filename" {
-            if values[i] is .Str { value } { out.filename = value.clone() } else { return .Err("invalid JSON body: filename must be a string") }
-        } else if low == "content_type" {
-            if values[i] is .Str { value } { out.content_type = value.clone() } else { return .Err("invalid JSON body: content_type must be a string") }
+        let val = values[i].clone()
+        if low == "owner" || low == "filename" || low == "content_type" {
+            let fname = low.clone()
+            match val {
+                .Null => {}
+                .Str { value } => {
+                    if low == "owner" { out.owner = value.clone() }
+                    else if low == "filename" { out.filename = value.clone() }
+                    else { out.content_type = value.clone() }
+                }
+                other => return .Err("invalid JSON body: json: cannot unmarshal ${json_kind(other)} into Go struct field uploadRequest.${fname} of type string"),
+            }
         } else if low == "size" {
-            if values[i] is .Number { value } {
-                if parse_i64_opt(value.text.clone()) is .Some(n) {
-                    out.size = n
-                    out.has_size = true
-                } else { return .Err("invalid JSON body: size must be an integer") }
-            } else { return .Err("invalid JSON body: size must be an integer") }
+            match val {
+                .Null => { out.has_size = false }
+                .Number { value } => {
+                    if parse_i64_opt(value.text.clone()) is .Some(n) {
+                        out.size = n
+                        out.has_size = true
+                    } else {
+                        return .Err("invalid JSON body: json: cannot unmarshal number ${value.text} into Go struct field uploadRequest.size of type int64")
+                    }
+                }
+                other => return .Err("invalid JSON body: json: cannot unmarshal ${json_kind(other)} into Go struct field uploadRequest.size of type int64"),
+            }
         } else {
             return .Err("invalid JSON body: json: unknown field ${vsuite.quoted(key)}")
         }
@@ -86,7 +177,7 @@ fn presign(payload: str) -> Option<str> needs { artery.Fetch } fails { artery.Bi
 }
 
 fn presign_put(key: str, ctype: str, size: i64, ttl: i64) -> Option<str> needs { artery.Fetch } fails { artery.BindingError } {
-    let o = vsuite.Obj.new()
+    let o = JObj.new()
     o.text("key", key)
     o.text("method", "PUT")
     o.text("content_type", ctype)
@@ -96,7 +187,7 @@ fn presign_put(key: str, ctype: str, size: i64, ttl: i64) -> Option<str> needs {
 }
 
 fn presign_get(key: str, ttl: i64, ctype: str, disposition: str) -> Option<str> needs { artery.Fetch } fails { artery.BindingError } {
-    let o = vsuite.Obj.new()
+    let o = JObj.new()
     o.text("key", key)
     o.text("method", "GET")
     o.text("response_content_type", ctype)
@@ -128,7 +219,7 @@ fn create_upload(req: artery.Request, app: App, now: i64) -> artery.Response nee
         return err_response(413, "file_too_large", "files are limited to ${app.max_file_bytes} bytes")
     }
     let id = vsuite.new_id()?
-    let created = iso_z(now)
+    let created = iso_us_fixed(now)
     let ins = Db.run("INSERT INTO files (id, app_id, owner, filename, content_type, size, status, created_at) SELECT ?, ?, ?, ?, ?, ?, 'pending', ? WHERE (SELECT COALESCE(SUM(size), 0) FROM files WHERE app_id = ? AND owner = ?) + ? <= ?", [
         vsuite.text(id.clone()), vsuite.int(app.id), vsuite.text(req_json.owner.clone()), vsuite.text(filename.clone()),
         vsuite.text(ctype.clone()), vsuite.int(size), vsuite.text(created.clone()),
@@ -138,9 +229,9 @@ fn create_upload(req: artery.Request, app: App, now: i64) -> artery.Response nee
         return err_response(409, "quota_exceeded", "this owner's storage is limited to ${app.max_owner_bytes} bytes")
     }
     let key = "${app.name}/${id}"
-    let pres = try { presign_put(key.clone(), ctype.clone(), size, UPLOAD_TTL_I)? } catch {
+    let pres: Option<str> = if size == 0 { .None } else { try { presign_put(key.clone(), ctype.clone(), size, 900)? } catch {
         artery.BindingError { .. } => .None,
-    }
+    } }
     let .Some(upload_url) = pres else {
         let _ = try { let _ = Db.run("DELETE FROM files WHERE id = ?", [vsuite.text(id.clone())])?; true } catch { artery.BindingError { .. } => false }
         fail artery.BindingError { binding: "presign", reason: "presigned PUT could not be created" }
@@ -150,14 +241,14 @@ fn create_upload(req: artery.Request, app: App, now: i64) -> artery.Response nee
         filename: filename, content_type: ctype.clone(), size: size, status: "pending",
         created_at: created, completed_at: "",
     }
-    let headers = vsuite.Obj.new()
+    let headers = JObj.new()
     headers.text("Content-Type", ctype)
-    let o = vsuite.Obj.new()
+    let o = JObj.new()
     o.raw("file", file_json(f))
     o.text("upload_url", upload_url)
     o.text("upload_method", "PUT")
     o.raw("upload_headers", headers.done())
-    o.text("expires_at", iso_z(now + UPLOAD_TTL_I))
+    o.text("expires_at", json_ts_us(now + UPLOAD_TTL_US))
     json_response(201, o.done())
 }
 
@@ -201,7 +292,7 @@ fn complete_upload(req: artery.Request, app: App, raw_id: str, now: i64) -> arte
         res.log = "upload rejected app=${app.name} file=${f.id} reason=${mut_reason}"
         return res
     }
-    let done_at = iso_z(now)
+    let done_at = iso_us_fixed(now)
     let _ = Db.run("UPDATE files SET status = 'ready', completed_at = ? WHERE id = ? AND app_id = ? AND status = 'pending'", [
         vsuite.text(done_at), vsuite.text(f.id.clone()), vsuite.int(app.id),
     ])?
@@ -224,12 +315,12 @@ fn download_url(req: artery.Request, app: App, raw_id: str, now: i64) -> artery.
     let ctype: str = if is_text_type(f.content_type.clone()) { "${f.content_type}; charset=utf-8" } else { f.content_type.clone() }
     let disposition = content_disposition(disp, f.filename.clone())
     let key = "${f.app_name}/${f.id}"
-    match presign_get(key, DOWNLOAD_TTL_I, ctype, disposition.clone())? {
+    match presign_get(key, 300, ctype, disposition.clone())? {
         .Some(url) => {
-            let o = vsuite.Obj.new()
+            let o = JObj.new()
             o.text("url", url)
             o.text("disposition", disp)
-            o.text("expires_at", iso_z(now + DOWNLOAD_TTL_I))
+            o.text("expires_at", json_ts_us(now + DOWNLOAD_TTL_US))
             json_response(200, o.done())
         }
         .None => fail artery.BindingError { binding: "presign", reason: "presigned GET could not be created" },
@@ -247,6 +338,11 @@ fn delete_file(req: artery.Request, app: App, raw_id: str) -> artery.Response ne
     no_content()
 }
 
+fn route_seg(raw: str) -> bool {
+    let d = artery.url_decode(raw, false)
+    d.len() > 0 && d != "/"
+}
+
 fn decode_owner(raw: str) -> str { artery.url_decode(raw, false) }
 
 fn usage(req: artery.Request, app: App, raw_owner: str) -> artery.Response needs { Db } fails { artery.BindingError } {
@@ -256,7 +352,7 @@ fn usage(req: artery.Request, app: App, raw_owner: str) -> artery.Response needs
     let files_rows = Db.query("SELECT COUNT(*) AS files FROM files WHERE app_id = ? AND owner = ? AND status = 'ready'", [vsuite.int(app.id), vsuite.text(owner.clone())])?
     let bytes: i64 = if bytes_rows.len() > 0 { bytes_rows[0].int("bytes") } else { 0 }
     let files: i64 = if files_rows.len() > 0 { files_rows[0].int("files") } else { 0 }
-    let o = vsuite.Obj.new()
+    let o = JObj.new()
     o.int("bytes", bytes)
     o.int("files", files)
     o.int("limit_bytes", app.max_owner_bytes)
@@ -284,7 +380,7 @@ fn delete_owner(req: artery.Request, app: App, raw_owner: str) -> artery.Respons
             deleted += 1
         }
     }
-    let o = vsuite.Obj.new()
+    let o = JObj.new()
     o.int("deleted", deleted)
     let res = json_response(200, o.done())
     if deleted > 0 { res.log = "owner deleted app=${app.name} owner=${owner} files=${deleted}" }
@@ -294,7 +390,7 @@ fn delete_owner(req: artery.Request, app: App, raw_owner: str) -> artery.Respons
 
 fn sweep(now: i64) -> i64 needs { Db, Files } fails { artery.BindingError } {
     let deleted: i64 = 0
-    let cutoff = iso_z(now - PENDING_TTL_I)
+    let cutoff = iso_us_fixed(now - PENDING_TTL_US)
     while true {
         let rows = Db.query("SELECT ${FILE_COLS} FROM files f JOIN apps a ON a.id = f.app_id WHERE f.status = 'pending' AND f.created_at < ? ORDER BY f.created_at LIMIT 200", [vsuite.text(cutoff.clone())])?
         if rows.len() == 0 { break }
@@ -310,40 +406,91 @@ fn sweep(now: i64) -> i64 needs { Db, Files } fails { artery.BindingError } {
 fn healthz() -> artery.Response needs { Db } fails { artery.BindingError } {
     try {
         let _ = Db.query("SELECT 1", [])?
-        let o = vsuite.Obj.new()
+        let o = JObj.new()
         o.text("status", "ok")
         json_response(200, o.done())
     } catch { artery.BindingError { .. } => err_response(503, "unavailable", "database unreachable") }
 }
 
+fn has_bad_escape(p: str) -> bool {
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '%' {
+            if i + 2 >= p.len() || !hex_digit(p.byte(i + 1)) || !hex_digit(p.byte(i + 2)) { return true }
+            i += 3
+        } else { i += 1 }
+    }
+    false
+}
+
+fn clean_path(p: str) -> str {
+    let trailing = p.ends_with("/")
+    let stack: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." {
+            if stack.len() > 0 { let popped: str = try { stack.pop()? } catch { std.NotFound { .. } => "" }; let _ = popped }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    let out: str = ""
+    for i in 0..stack.len() {
+        out.push("/")
+        out.push(stack[i].clone())
+    }
+    if out.len() == 0 { return "/" }
+    if trailing && out != "/" { out.push("/") }
+    out
+}
+
+fn bad_escape_response() -> artery.Response {
+    artery.Response.text(400, "400 Bad Request")
+}
+
+fn clean_redirect(location: str) -> artery.Response {
+    let res = artery.Response.text(307, "<a href=\"${location}\">Temporary Redirect</a>.\n\n")
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res.headers.set("location", location)
+    res
+}
+
 fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, Files, artery.Crypto, artery.Fetch, artery.RequestData } fails { artery.BindingError } {
     let p = artery.Request.path(req.clone())
+    if has_bad_escape(p.clone()) { return bad_escape_response() }
+    let cleaned = clean_path(p.clone())
+    if cleaned != p {
+        let q = req.query_string()
+        let loc: str = if q.len() > 0 { "${cleaned}?${q}" } else { cleaned }
+        return clean_redirect(loc)
+    }
     let m = req.method.clone()
+    let is_get: bool = m == "GET" || m == "HEAD"
     let now = now_of(req.clone())
-    if m == "GET" && p == "/healthz" { return healthz()? }
+    if is_get && p == "/healthz" { return healthz()? }
     if m == "POST" && p == "/__internal/sweep" && (req.header("x-vupload-internal") ?? "") == "1" {
         let n = sweep(now)?
-        let o = vsuite.Obj.new()
+        let o = JObj.new()
         o.int("swept", n)
         return json_response(200, o.done())
     }
     let known = (m == "POST" && p == "/v1/uploads")
-        || ((m == "GET" || m == "DELETE" || m == "POST") && p.starts_with("/v1/files/"))
-        || ((m == "GET" || m == "DELETE") && p.starts_with("/v1/owners/"))
+        || ((is_get || m == "DELETE" || m == "POST") && p.starts_with("/v1/files/"))
+        || ((is_get || m == "DELETE") && p.starts_with("/v1/owners/"))
     if !known { return err_response(404, "not_found", "no such endpoint") }
     let app = match app_auth(req.clone())? {
         .Ok(a) => a,
         .Err(res) => return res,
     }
     if m == "POST" && p == "/v1/uploads" { return create_upload(req, app, now)? }
-    if m == "GET" && p.starts_with("/v1/files/") {
+    if is_get && p.starts_with("/v1/files/") {
         let rest = p[10..].clone()
         if rest.ends_with("/complete") {
             // GET complete isn't a route in Go.
         } else if rest.ends_with("/url") {
             let raw_id = rest[0..rest.len() - 4].clone()
-            if raw_id.len() > 0 && !raw_id.contains("/") { return download_url(req, app, raw_id, now)? }
-        } else if !rest.contains("/") && rest.len() > 0 {
+            if raw_id.len() > 0 && !raw_id.contains("/") && route_seg(raw_id.clone()) { return download_url(req, app, raw_id, now)? }
+        } else if !rest.contains("/") && rest.len() > 0 && route_seg(rest.clone()) {
             let f = match lookup(req, app.clone(), rest)? {
                 .Ok(f) => f,
                 .Err(res) => return res,
@@ -354,22 +501,22 @@ fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, Files, art
     }
     if m == "DELETE" && p.starts_with("/v1/files/") {
         let rest = p[10..].clone()
-        if rest.len() > 0 && !rest.contains("/") { return delete_file(req, app, rest)? }
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { return delete_file(req, app, rest)? }
         return err_response(404, "not_found", "no such endpoint")
     }
     if m == "POST" && p.starts_with("/v1/files/") && p.ends_with("/complete") {
         let rest = p[10..p.len() - 9].clone()
-        if rest.len() > 0 && !rest.contains("/") { return complete_upload(req, app, rest, now)? }
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { return complete_upload(req, app, rest, now)? }
         return err_response(404, "not_found", "no such endpoint")
     }
-    if m == "GET" && p.starts_with("/v1/owners/") && p.ends_with("/usage") {
+    if is_get && p.starts_with("/v1/owners/") && p.ends_with("/usage") {
         let rest = p[11..p.len() - 6].clone()
-        if rest.len() > 0 && !rest.contains("/") { return usage(req, app, rest)? }
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { return usage(req, app, rest)? }
         return err_response(404, "not_found", "no such endpoint")
     }
     if m == "DELETE" && p.starts_with("/v1/owners/") {
         let rest = p[11..].clone()
-        if rest.len() > 0 && !rest.contains("/") { return delete_owner(req, app, rest)? }
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { return delete_owner(req, app, rest)? }
         return err_response(404, "not_found", "no such endpoint")
     }
     // POST /v1/files/<id>/complete reaches here because `known` above only listed GET/DELETE files;

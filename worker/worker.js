@@ -106,7 +106,15 @@ async function handle(request, env, ctx) {
 	envSingleton = env;
 	const headers = cleanHeaders(request.headers);
 	headers.set("x-vupload-now", String(Math.floor(Date.now() / 1000)));
+	headers.set("x-vupload-now-us", String(Date.now() * 1000));
 	const url = new URL(request.url);
+	const knownMethod = request.method === "GET" || request.method === "HEAD" || request.method === "POST" || request.method === "PUT" || request.method === "PATCH" || request.method === "DELETE";
+	if (!knownMethod) {
+		return new Response(JSON.stringify({ error: { code: "not_found", message: "no such endpoint" } }) + "\n", {
+			status: 404,
+			headers: { "content-type": "application/json", "cache-control": "no-store" },
+		});
+	}
 	let response;
 	try {
 		const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
@@ -119,7 +127,6 @@ async function handle(request, env, ctx) {
 		});
 	}
 	const out = new Headers(response.headers);
-	if (!out.has("cache-control") && response.status !== 204) out.set("cache-control", "no-store");
 	if (response.status === 204 || response.status === 304) return new Response(null, { status: response.status, headers: out });
 	return new Response(response.body, { status: response.status, headers: out });
 }
@@ -131,7 +138,7 @@ export default {
 	async scheduled(event, env, ctx) {
 		envSingleton = env;
 		try {
-			const res = await app.fetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers: { "x-vupload-internal": "1", "x-vupload-now": String(Math.floor(Date.now() / 1000)) } }), env, ctx);
+			const res = await app.fetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers: { "x-vupload-internal": "1", "x-vupload-now": String(Math.floor(Date.now() / 1000)), "x-vupload-now-us": String(Date.now() * 1000) } }), env, ctx);
 			if (res.status >= 500) console.error("vupload sweep answered", res.status);
 		} catch (e) {
 			console.error("vupload sweep failed:", e?.message ?? e);

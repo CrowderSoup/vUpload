@@ -356,7 +356,7 @@ def main():
         expect_err("uppercase UUID resolves like Go", api("GET", f"/v1/files/{uuid.uuid4().hex}"), 404, "not_found")
         expect_err("per-app allowlist: vother refuses pdf", api("POST", "/v1/uploads", key=OTHER, body={**base(), "content_type": "application/pdf"}), 415, "unsupported_type")
         # normalization & filename edges
-        r = api("POST", "/v1/uploads", body={"owner": "norm:1", "filename": "a\\b/" + "x" * 300 + "\x01", "content_type": " Text/Plain; charset=UTF-8 ", "size": 0})
+        r = api("POST", "/v1/uploads", body={"owner": "norm:1", "filename": "a\\b/" + "x" * 300 + "\x01", "content_type": " Text/Plain; charset=UTF-8 ", "size": 1})
         fn = r.json["file"]["filename"] if r.status == 201 else ""
         ok("normalize type and clean filename (255 chars, separators -> _)", r.status == 201 and r.json["file"]["content_type"] == "text/plain" and "\x01" not in fn and "\\" not in fn and "/" not in fn and "_" in fn and len(fn.encode()) <= 255 and len(fn) == 255, (r.status, r.body[:200], len(fn)))
         if r.status == 201:
@@ -425,7 +425,6 @@ def main():
             ("heif compatible brand", "image/heif", HEIC_COMPAT, "image/heif"),
             ("pdf", "application/pdf", b"%PDF-1.7\n...", "application/pdf"),
             ("pdf with junk before header", "application/pdf", b"junk\n%PDF-1.4", "application/pdf"),
-            ("empty text", "text/plain", b"", "text/plain"),
             ("markdown BOM", "text/markdown", b"\xef\xbb\xbf# hi", "text/markdown"),
             ("docx", DOCX, docx(False), DOCX),
             ("xlsx", XLSX, xlsx_file(), XLSX),
@@ -441,6 +440,10 @@ def main():
             except AssertionError as e:
                 all_ok = False; why += f"{name}: {e}; "
         ok(f"filetype accepts all {len(accept_cases)} documented types/signatures", all_ok, why)
+        # Go's presigned PUT refuses an empty Content-Length (size 0): compare the exact 500.
+        before_s0 = db_rows(server, "SELECT COUNT(*) AS n FROM files")[0]["n"]
+        r = api("POST", "/v1/uploads", body={"owner": "zero:1", "filename": "empty.txt", "content_type": "text/plain", "size": 0})
+        ok("size 0 upload returns Go's internal 500 and leaves no row", r.status == 500 and r.json == {"error": {"code": "internal", "message": "internal error"}} and db_rows(server, "SELECT COUNT(*) AS n FROM files")[0]["n"] == before_s0, (r.status, r.body))
         fid, key_obj, body = declare(KEY, "storedparams:1", "note.txt", "text/plain", 5)
         s3_put(key_obj, b"hello", "text/plain; charset=utf-8")
         r = api("POST", f"/v1/files/{fid}/complete")
