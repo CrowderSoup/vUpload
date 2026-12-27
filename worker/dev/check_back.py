@@ -1,0 +1,152 @@
+"""Rehearse the way back after opening: move old Go/Postgres/Spaces -> D1/R2, open, upload 5,
+delete 2, dry-run back, apply back, verify old Postgres and Spaces; deleted old objects stay."""
+import hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile, uuid
+HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from go_support import (Postgres, S3Standin, Worker, S3Client, build_go, go_cli, GoServer, put_presigned,
+                        d1_sqlite, ACCESS, SECRET, TMP)
+
+failed = []
+def ok(name, cond, more=""):
+    if cond: print("PASS " + name)
+    else: failed.append(name); print("FAIL " + name + ": " + str(more)[:1800])
+
+def node(args, env, check=True):
+    r = subprocess.run(["node"] + args, cwd=WORKER, capture_output=True, text=True, env=env)
+    if check and r.returncode != 0: raise RuntimeError(f"node {args[:2]} failed:\n{r.stdout}\n{r.stderr}")
+    return r
+
+def main():
+    pg = Postgres("vupload"); s3 = None; go = None; w = None
+    work = tempfile.mkdtemp(prefix="vup-back-", dir=TMP)
+    try:
+        binary = build_go(work); db_url = pg.url()
+        rc, out, err = go_cli(binary, db_url, ["migrate"]); assert rc == 0, err
+        rc, out, err = go_cli(binary, db_url, ["apps", "create", "vtodo", "--max-file", "10MiB", "--max-owner", "100MiB", "--types", "image/png"]); assert rc == 0, err
+        key = out.strip().splitlines()[-1]
+        s3 = S3Standin(["crowdersoup-vupload"])
+        go = GoServer(binary, db_url, s3.endpoint, "crowdersoup-vupload")
+        auth = {"authorization": "Bearer " + key}
+        def png(i): return b"\x89PNG\r\n\x1a\n" + bytes([i % 256]) * 92
+        def upload_via_go(owner, name, data):
+            r = go.request("POST", "/v1/uploads", body={"owner": owner, "filename": name, "content_type": "image/png", "size": len(data)}, headers=auth)
+            assert r.status == 201, (r.status, r.body)
+            body = r.json
+            assert put_presigned(body["upload_url"], data, "image/png").status == 200
+            r = go.request("POST", f"/v1/files/{body['file']['id']}/complete", headers=auth)
+            assert r.status == 200, (r.status, r.body)
+            return body["file"]["id"]
+        old_ids = {}
+        for i in range(4):
+            d = png(i + 10)
+            old_ids[upload_via_go("workspace:1", f"old-{i}.png", d)] = d
+        go.stop(); go = None
+
+        state = os.path.join(work, "state")
+        w0 = Worker(state, bucket="vupload-r2"); w0.stop()
+        d1 = d1_sqlite(state)
+        base_env = dict(os.environ, DATABASE_URL=db_url, TZ="UTC",
+                        SPACES_ENDPOINT=s3.endpoint, SPACES_REGION="auto", SPACES_ACCESS_KEY_ID=ACCESS,
+                        SPACES_SECRET_ACCESS_KEY=SECRET, SPACES_BUCKET="crowdersoup-vupload",
+                        VUPLOAD_D1_SQLITE=d1)
+        exp_path = os.path.join(work, "exp.json")
+        r = node(["move/export.mjs", exp_path], base_env); assert r.returncode == 0, r.stderr
+        r = node(["move/load.mjs", exp_path, "--sqlite", d1], base_env); assert r.returncode == 0, r.stderr
+
+        w = Worker(state, bucket="vupload-r2")
+        r2_env = dict(base_env,
+                      R2_ENDPOINT=f"http://127.0.0.1:{w.port}/cdn-cgi/local/r2/s3", R2_REGION="auto",
+                      R2_ACCESS_KEY_ID=ACCESS, R2_SECRET_ACCESS_KEY=SECRET, R2_BUCKET="vupload-r2")
+        r = node(["move/copy.mjs", "--sqlite", d1], r2_env); assert r.returncode == 0, (r.stdout, r.stderr)
+        r = node(["move/verify.mjs", "--sqlite", d1], r2_env); assert r.returncode == 0, (r.stdout, r.stderr)
+        r = node(["move/open.mjs", "--sqlite", d1], r2_env); assert r.returncode == 0, (r.stdout, r.stderr)
+        ok("move opened after verify", "Opened vUpload" in r.stdout, r.stdout + r.stderr)
+
+        # Upload 5 new files through the opened Worker.
+        def upload_worker(i):
+            data = png(i + 40)
+            r = w.request("POST", "/v1/uploads", body={"owner": "workspace:1", "filename": f"new-{i}.png", "content_type": "image/png", "size": len(data)}, headers=auth)
+            assert r.status == 201, (r.status, r.body)
+            body = r.json
+            pr = put_presigned(body["upload_url"], data, "image/png")
+            assert pr.status == 200, (pr.status, pr.body)
+            r = w.request("POST", f"/v1/files/{body['file']['id']}/complete", headers=auth)
+            assert r.status == 200, (r.status, r.body)
+            return body["file"]["id"], data
+        new_ids = {}
+        for i in range(5):
+            fid, data = upload_worker(i); new_ids[fid] = data
+        # Delete 2 of the old files on the new side.
+        deleted = list(old_ids)[:2]
+        for fid in deleted:
+            r = w.request("DELETE", f"/v1/files/{fid}", headers=auth); assert r.status == 204, (r.status, r.body)
+
+        old_spaces = S3Client(s3.endpoint, "crowdersoup-vupload")
+        new_r2 = S3Client(f"http://127.0.0.1:{w.port}/cdn-cgi/local/r2/s3", "vupload-r2")
+        def pg_ids():
+            return set(pg.psql("SELECT id::text FROM files").splitlines())
+        def old_keys(): return set(old_spaces.list())
+        def r2_keys(): return set(new_r2.list())
+        def d1_rows():
+            c = sqlite3.connect(d1, timeout=20); c.row_factory = sqlite3.Row
+            try: return [dict(r) for r in c.execute("SELECT id, app_id, owner, filename, content_type, size, status, created_at, completed_at FROM files ORDER BY created_at, id")]
+            finally: c.close()
+
+        before_pg = pg_ids(); before_old = old_keys(); before_r2 = r2_keys()
+        ok("rehearsal state: 5 added, 2 deleted, R2/Spaces differ",
+           len(new_ids) == 5 and {f"vtodo/{i}" for i in new_ids}.issubset(before_r2) and set(deleted).issubset(before_pg)
+           and not ({f"vtodo/{i}" for i in deleted} & before_r2)
+           and before_old == {f"vtodo/{i}" for i in old_ids}, (len(new_ids), len(before_pg), len(before_r2), len(before_old)))
+
+        # Dry run first: no writes anywhere.
+        r = node(["move/back.mjs", "--sqlite", d1, "--dry-run"], r2_env)
+        ok("back dry run plans 5 additions, 2 old row deletions, 5 object copies, no changes",
+           r.returncode == 0 and "add 5 files" in r.stdout and "delete 2 old Postgres rows" in r.stdout and "copy 5 objects" in r.stdout
+           and "no changes made" in r.stdout and pg_ids() == before_pg and old_keys() == before_old and r2_keys() == before_r2,
+           (r.returncode, r.stdout[:600], r.stderr[:400]))
+
+        # Never overwrite an old object: plant different bytes at one new key in old Spaces; dry-run/apply must refuse.
+        conflict_key = f"vtodo/{next(iter(new_ids))}"
+        old_spaces.put(conflict_key, b"an old object with other bytes", "image/png")
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply"], r2_env, check=False)
+        ok("back refuses to overwrite an old Spaces object with different bytes", r.returncode != 0 and "different bytes" in r.stderr
+           and old_spaces.get(conflict_key).raw == b"an old object with other bytes" and pg_ids() == before_pg,
+           (r.returncode, r.stderr[:400]))
+        old_spaces.delete(conflict_key)
+        ok("test cleanup restored old Spaces before apply", old_keys() == before_old)
+
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply"], r2_env)
+        ok("back apply succeeds and verifies", r.returncode == 0 and "Back applied" in r.stdout and "verified" in r.stdout, (r.returncode, r.stdout, r.stderr))
+        after_pg = pg_ids(); after_old = old_keys(); after_r2 = r2_keys(); d1_files = d1_rows()
+        ok("old Postgres files now match new D1 exactly (4 - 2 + 5 = 7)",
+           after_pg == {f["id"] for f in d1_files} and len(after_pg) == 7 and after_r2 == {f"vtodo/{f['id']}" for f in d1_files},
+           (len(after_pg), len(d1_files), len(after_r2)))
+        exp2_path = os.path.join(work, "exp2.json")
+        r = node(["move/export.mjs", exp2_path], r2_env); assert r.returncode == 0, r.stderr
+        exp2 = json.load(open(exp2_path))
+        pg_files = {f["id"]: f for f in exp2["files"]}
+        fields = ["id", "app_id", "owner", "filename", "content_type", "size", "status", "created_at", "completed_at"]
+        ok("every old Postgres row matches D1 by content after back",
+           all(all(pg_files[f["id"]][k] == f[k] for k in fields) for f in d1_files), [(f["id"], pg_files.get(f["id"]), f) for f in d1_files if pg_files.get(f["id"]) != f][:1])
+        # Old Spaces never loses or overwrites old objects: 4 old (including 2 deleted) + 5 new = 9.
+        ok("old Spaces kept all 4 old objects (deleted 2 included) and received 5 new objects",
+           after_old == before_old | {f"vtodo/{i}" for i in new_ids} and len(after_old) == 9, (len(after_old), sorted(after_old - before_old)))
+        ok("deleted old Spaces objects still hold their original bytes",
+           all(old_spaces.get(f"vtodo/{i}").raw == old_ids[i] for i in deleted))
+        ok("new objects in old Spaces match R2 bytes and type",
+           all(old_spaces.get(f"vtodo/{i}").raw == data and old_spaces.get(f"vtodo/{i}").header("content-type") == "image/png"
+               for i, data in new_ids.items()))
+        ok("every R2 object exists identically in old Spaces",
+           all(old_spaces.get(k).raw == new_r2.get(k).raw for k in after_r2))
+    finally:
+        for obj in (go, w, s3):
+            try:
+                if obj: obj.stop()
+            except Exception: pass
+        pg.stop(); shutil.rmtree(work, ignore_errors=True)
+    if failed:
+        print(f"\n{len(failed)} FAILED: {failed}"); sys.exit(1)
+    print("\nALL BACK CHECKS PASSED")
+
+if __name__ == "__main__":
+    main()

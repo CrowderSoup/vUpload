@@ -30,6 +30,13 @@ stand-in only.
   `VUPLOAD_D1_ID=... node worker/admin/apps.mjs apps list` (via `cf d1 query` and your `cf auth
   login`), or `--sqlite FILE` locally. Same flags/checks/output; new keys are printed once on stdout
   and only their sha256 is stored/logged.
+- `open.mjs` is the only way to open: it runs `verify.mjs` itself and writes the open marker only
+  when verification passes. Until then `/v1/` answers 503 with `Retry-After` and the sweep does
+  nothing.
+- `back.mjs` is the way back after opening: dry run first, then `--apply` brings files added or
+  deleted since opening to old Postgres and Spaces (copying new R2 objects first, updating/removing
+  old Postgres rows, never deleting or overwriting an old Spaces object; deleted files' old objects
+  stay in Spaces) and verifies rows and objects afterwards.
 - `cloudflare_probe.mjs` is the short test-deployment-only probe below.
 
 ## Addresses that upload directly from a browser today
@@ -148,9 +155,14 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
 - **Before step 5** (nothing written to the new Worker): restart the old Go vUpload service and
   point app bindings back to it. Old Postgres and Spaces were never modified, so nothing is lost.
   The R2/D1 objects can be discarded or left as a stale copy.
-- **After step 5** (new Worker has accepted writes): old Postgres/Spaces do not contain them. There
-  is no reverse move tool; stop new writes, keep both sides frozen and decide manually (or extend
-  `worker/move` for a reverse export/copy). Do not silently point apps back and lose new uploads.
+- **After step 5** (new Worker has accepted writes, within the two-week window): keep the old
+  server as it was, freeze new writes, run `back.mjs --dry-run` first and check its plan, then
+  `back.mjs --apply`. It copies objects for new files from R2 to Spaces first (refusing to overwrite
+  any existing old object with different bytes), brings added/changed file rows and added apps to
+  old Postgres, deletes old Postgres rows for files deleted since opening (their old Spaces objects
+  are never deleted), and verifies every row and R2 object afterwards. Then point app bindings back
+  to the old server. Deleted old objects remain in Spaces for later retention/cleanup; do not
+  silently point apps back before back verification passes.
 
 ## What only a test on Cloudflare can show
 

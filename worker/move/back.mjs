@@ -1,0 +1,182 @@
+#!/usr/bin/env node
+// The way back after opening: bring files added or deleted since opening to the old Postgres
+// and Spaces. Dry run by default; --apply copies new objects first, then changes old Postgres rows.
+// Never deletes or overwrites an old Spaces object. Verifies rows and objects afterwards.
+// Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/back.mjs --sqlite FILE | --d1-id ID [--dry-run]
+import { die, openD1, psql, readArgs, readExport, sha256Hex, sourceStore, targetStore, sqlQuote } from "./lib.mjs";
+
+const { positional, flags } = readArgs();
+if (positional.length) die("usage: back.mjs --sqlite FILE | --d1-id ID [--dry-run | --apply]");
+if (flags.apply && flags["dry-run"]) die("use --apply or --dry-run, not both");
+const apply = flags.apply === true;
+const d1 = await openD1(flags);
+const openRows = d1.query("SELECT opened_at FROM move_guard WHERE id = 1 LIMIT 1");
+if (openRows.length !== 1) die("the new app has not been opened yet; refusing to go back");
+const oldStore = sourceStore();
+const newStore = targetStore();
+
+function rowsOf(d1AppList, d1FileList) {
+	return { apps: new Map(d1AppList.map((a) => [a.id, a])), files: new Map(d1FileList.map((f) => [f.id, f])) };
+}
+function d1State() {
+	const apps = d1.query("SELECT id, name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at FROM apps ORDER BY id").map((r) => ({
+		id: Number(r.id), name: r.name, key_hash: r.key_hash, max_file_bytes: Number(r.max_file_bytes),
+		max_owner_bytes: Number(r.max_owner_bytes), allowed_types: JSON.parse(r.allowed_types),
+		created_at: r.created_at, key_rotated_at: r.key_rotated_at,
+	}));
+	const files = d1.query("SELECT f.id, f.app_id, a.name AS app_name, f.owner, f.filename, f.content_type, f.size, f.status, f.created_at, f.completed_at FROM files f JOIN apps a ON a.id = f.app_id ORDER BY f.created_at, f.id").map((r) => ({
+		id: r.id, app_id: Number(r.app_id), app_name: r.app_name, owner: r.owner, filename: r.filename,
+		content_type: r.content_type, size: Number(r.size), status: r.status, created_at: r.created_at,
+		completed_at: r.completed_at ?? null,
+	}));
+	return { apps: new Map(apps.map((a) => [a.id, a])), files: new Map(files.map((f) => [f.id, f])) };
+}
+function validatePg(pg) {
+	if (!pg || pg.version !== 1 || !Array.isArray(pg.apps) || !Array.isArray(pg.files)) die("old Postgres export has an unexpected shape; refusing to go back");
+}
+const FILE_FIELDS = ["id", "app_id", "owner", "filename", "content_type", "size", "status", "created_at", "completed_at"];
+const sameFile = (a, b) => FILE_FIELDS.every((k) => a[k] === b[k]);
+const APP_FIELDS = ["id", "name", "key_hash", "max_file_bytes", "max_owner_bytes", "allowed_types", "created_at", "key_rotated_at"];
+const sameApp = (a, b) => sameAppJson(a, b);
+function sameAppJson(a, b) { return APP_FIELDS.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k])); }
+
+async function plan() {
+	const pg = readExport(); validatePg(pg);
+	const pgApps = new Map(pg.apps.map((a) => [a.id, a]));
+	const pgFiles = new Map(pg.files.map((f) => [f.id, f]));
+	const cur = d1State();
+	const appsAdded = [];
+	for (const a of cur.apps.values()) {
+		const old = pgApps.get(a.id);
+		if (old) {
+			if (!sameApp(old, a)) die(`app ${a.id} (${a.name}) differs between old Postgres and new D1; back only copies files and added apps, refusing`);
+		} else {
+			if ([...pgApps.values()].some((x) => x.name === a.name)) die(`app name ${a.name} already exists in old Postgres with another id; refusing`);
+			appsAdded.push(a);
+		}
+	}
+	const knownAppIds = new Set([...pgApps.keys(), ...appsAdded.map((a) => a.id)]);
+	const appName = new Map(cur.apps.values().map((a) => [a.id, a.name]));
+	const added = [], changed = [], deleted = [];
+	for (const f of cur.files.values()) {
+		if (!knownAppIds.has(f.app_id)) die(`file ${f.id} is for app ${f.app_id}, which is missing from old Postgres; refusing`);
+		const old = pgFiles.get(f.id);
+		if (!old) added.push(f);
+		else if (!sameFile(old, f)) changed.push({ old, cur: f });
+	}
+	for (const old of pgFiles.values()) if (!cur.files.has(old.id)) deleted.push(old);
+
+	const oldEntries = await oldStore.list();
+	const oldKeys = new Set(oldEntries.map((e) => e.key));
+	const newEntries = await newStore.list();
+	const newKeys = new Set(newEntries.map((e) => e.key));
+	const objectsToCopy = [];
+	for (const f of cur.files.values()) {
+		const name = appName.get(f.app_id);
+		const key = `${name}/${f.id}`;
+		const inNew = newKeys.has(key), inOld = oldKeys.has(key);
+		if (f.status === "ready" && !inNew) die(`ready file ${f.id} has no object ${key} in R2; refusing to go back`);
+		if (!inNew) continue;
+		const n = await newStore.get(key);
+		if (!n) die(`object ${key} disappeared from R2 while planning`);
+		if (inOld) {
+			const o = await oldStore.get(key);
+			if (!o || o.bytes.length !== n.bytes.length || o.contentType !== n.contentType || sha256Hex(o.bytes) !== sha256Hex(n.bytes)) {
+				die(`old Spaces object ${key} already exists with different bytes/type; refusing to overwrite it`);
+			}
+		} else {
+			objectsToCopy.push({ key, id: f.id, size: n.bytes.length });
+		}
+	}
+	return { pg, pgApps, pgFiles, cur, appsAdded, added, changed, deleted, oldKeys, objectsToCopy };
+}
+
+const p = await plan();
+const summary = `add ${p.added.length} files, update ${p.changed.length}, delete ${p.deleted.length} old Postgres rows, copy ${p.objectsToCopy.length} objects to Spaces${p.appsAdded.length ? `, add ${p.appsAdded.length} apps` : ""}`;
+if (!apply) {
+	console.log(`Back dry run: would ${summary}; old Spaces objects are never deleted or overwritten; no changes made.`);
+	for (const a of p.appsAdded) console.log(`PLAN add app ${a.id} ${a.name}`);
+	for (const f of p.added) console.log(`PLAN add file ${f.id} ${f.app_name}/${f.id}`);
+	for (const c of p.changed) console.log(`PLAN update file ${c.cur.id}`);
+	for (const d of p.deleted) console.log(`PLAN delete old Postgres row ${d.id} (old Spaces object kept)`);
+	for (const o of p.objectsToCopy) console.log(`PLAN copy object ${o.key}`);
+	d1.close();
+	process.exit(0);
+}
+
+// Apply objects first: never overwrite/delete an old Spaces object.
+for (const o of p.objectsToCopy) {
+	const n = await newStore.get(o.key);
+	if (!n) die(`object ${o.key} disappeared from R2 during apply`);
+	const existing = await oldStore.head(o.key);
+	if (existing) {
+		const oldObj = await oldStore.get(o.key);
+		if (!oldObj || sha256Hex(oldObj.bytes) !== sha256Hex(n.bytes) || oldObj.contentType !== n.contentType) {
+			die(`old Spaces object ${o.key} appeared with different bytes/type; refusing to overwrite it`);
+		}
+		continue;
+	}
+	await oldStore.put(o.key, n.bytes, n.contentType);
+}
+
+// Apply old Postgres changes in one transaction (old objects are untouched).
+const stmts = [];
+for (const a of p.appsAdded) {
+	stmts.push(`INSERT INTO apps (id, name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at) VALUES (${a.id}, ${sqlQuote(a.name)}, decode(${sqlQuote(a.key_hash)}, 'hex'), ${a.max_file_bytes}, ${a.max_owner_bytes}, ARRAY[${a.allowed_types.map(sqlQuote).join(",")}]::text[], ${sqlQuote(a.created_at)}, ${sqlQuote(a.key_rotated_at)}) ON CONFLICT (id) DO NOTHING`);
+}
+for (const f of p.added) {
+	stmts.push(`INSERT INTO files (id, app_id, owner, filename, content_type, size, status, created_at, completed_at) VALUES (${sqlQuote(f.id)}::uuid, ${f.app_id}, ${sqlQuote(f.owner)}, ${sqlQuote(f.filename)}, ${sqlQuote(f.content_type)}, ${f.size}, ${sqlQuote(f.status)}, ${sqlQuote(f.created_at)}, ${f.completed_at === null ? "NULL" : sqlQuote(f.completed_at)}) ON CONFLICT (id) DO NOTHING`);
+}
+for (const c of p.changed) {
+	const f = c.cur;
+	stmts.push(`UPDATE files SET app_id = ${f.app_id}, owner = ${sqlQuote(f.owner)}, filename = ${sqlQuote(f.filename)}, content_type = ${sqlQuote(f.content_type)}, size = ${f.size}, status = ${sqlQuote(f.status)}, created_at = ${sqlQuote(f.created_at)}, completed_at = ${f.completed_at === null ? "NULL" : sqlQuote(f.completed_at)} WHERE id = ${sqlQuote(f.id)}::uuid`);
+}
+for (const d of p.deleted) stmts.push(`DELETE FROM files WHERE id = ${sqlQuote(d.id)}::uuid`);
+if (p.appsAdded.length) stmts.push(`SELECT setval('apps_id_seq', GREATEST((SELECT last_value FROM apps_id_seq), (SELECT COALESCE(MAX(id), 0) FROM apps)), true)`);
+if (stmts.length) psql(`BEGIN;\n${stmts.join(";\n")};\nCOMMIT;`);
+
+// Verify afterwards: old Postgres rows match new D1; every R2 object is in Spaces identically;
+// every old Spaces object that existed before apply is still there.
+const pg2 = readExport(); validatePg(pg2);
+const pgApps2 = new Map(pg2.apps.map((a) => [a.id, a]));
+const pgFiles2 = new Map(pg2.files.map((f) => [f.id, f]));
+const cur2 = d1State();
+const problems = [];
+for (const a of cur2.apps.values()) {
+	const old = pgApps2.get(a.id);
+	if (!old || !sameApp(old, a)) problems.push(`old Postgres app ${a.id} does not match new D1`);
+}
+if (pgFiles2.size !== cur2.files.size) problems.push(`old Postgres has ${pgFiles2.size} files, new D1 has ${cur2.files.size}`);
+for (const f of cur2.files.values()) {
+	const old = pgFiles2.get(f.id);
+	if (!old) { problems.push(`old Postgres missing file ${f.id}`); continue; }
+	if (!sameFile(old, f)) problems.push(`old Postgres file ${f.id} differs from new D1`);
+}
+for (const id of pgFiles2.keys()) if (!cur2.files.has(id)) problems.push(`old Postgres has extra file ${id}`);
+const oldAfter = new Set((await oldStore.list()).map((e) => e.key));
+for (const k of p.oldKeys) if (!oldAfter.has(k)) problems.push(`old Spaces object ${k} disappeared`);
+const newAfter = await newStore.list();
+let checked = 0;
+for (const e of newAfter) {
+	if (!oldAfter.has(e.key)) { problems.push(`old Spaces missing object ${e.key}`); continue; }
+	const o = await oldStore.get(e.key), n = await newStore.get(e.key);
+	if (!o || !n) { problems.push(`object ${e.key} disappeared during verification`); continue; }
+	if (o.bytes.length !== n.bytes.length) problems.push(`object ${e.key} size differs`);
+	if (o.contentType !== n.contentType) problems.push(`object ${e.key} type differs`);
+	if (sha256Hex(o.bytes) !== sha256Hex(n.bytes)) problems.push(`object ${e.key} sha256 differs`);
+	checked++;
+}
+for (const f of cur2.files.values()) {
+	if (f.status !== "ready") continue;
+	const key = `${f.app_name}/${f.id}`;
+	const h = await oldStore.head(key);
+	if (!h) problems.push(`old Spaces missing ready file object ${key}`);
+}
+if (problems.length) {
+	for (const x of problems.slice(0, 30)) console.error("move: " + x);
+	if (problems.length > 30) console.error(`move: and ${problems.length - 30} more`);
+	d1.close();
+	process.exit(1);
+}
+console.log(`Back applied: ${summary}; verified ${pg2.files.length} files in old Postgres, ${checked} R2 objects in Spaces, ${p.oldKeys.size} old Spaces objects kept.`);
+d1.close();
