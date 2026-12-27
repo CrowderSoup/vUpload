@@ -636,7 +636,16 @@ fn clean_redirect(location: str) -> artery.Response {
     res
 }
 
-fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars, artery.RequestData } fails { artery.BindingError } {
+fn internal_authorized(req: artery.Request) -> bool needs { artery.Vars, artery.Crypto, artery.RequestData } fails { artery.BindingError } {
+    let want = artery.Vars.get("INTERNAL_KEY") ?? ""
+    let got = req.header("x-vupload-internal") ?? ""
+    if want.len() == 0 || got.len() == 0 { return false }
+    let a = artery.sha256_of(std.bytes.of_str(got))?
+    let b = artery.sha256_of(std.bytes.of_str(want))?
+    artery.equal(a, b)?
+}
+
+fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, Files, artery.Crypto, artery.Fetch, artery.Vars, artery.RequestData } fails { artery.BindingError } {
     let p = artery.Request.path(req.clone())
     if has_bad_escape(p.clone()) { return bad_escape_response() }
     let cleaned = clean_path(p.clone())
@@ -650,17 +659,17 @@ fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, artery.Cry
     let now = now_of(req.clone())
     if is_get && p == "/healthz" { return healthz()? }
     if m == "POST" && p == "/__internal/sweep" {
-        let want = artery.Vars.get("INTERNAL_KEY") ?? ""
-        let got = req.header("x-vupload-internal") ?? ""
-        if want.len() > 0 && got.len() > 0 {
-            let a = artery.sha256_of(std.bytes.of_str(got))?
-            let b = artery.sha256_of(std.bytes.of_str(want))?
-            if artery.equal(a, b)? {
-                let n = sweep(now)?
-                let o = JObj.new()
-                o.int("swept", n)
-                return json_response(200, o.done())
-            }
+        if internal_authorized(req.clone())? {
+            let n = sweep(now)?
+            let o = JObj.new()
+            o.int("swept", n)
+            return json_response(200, o.done())
+        }
+    }
+    if m == "POST" && p == "/__internal/export" {
+        if internal_authorized(req.clone())? {
+            let out = vup_export_run(now)?
+            return json_response(200, out)
         }
     }
     let known = (m == "POST" && p == "/v1/uploads")
@@ -713,7 +722,7 @@ fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, artery.Cry
     err_response(404, "not_found", "no such endpoint")
 }
 
-pub fn vup_dispatch(req: artery.Request) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars, artery.RequestData } fails { artery.BindingError } {
+pub fn vup_dispatch(req: artery.Request) -> artery.Response needs { Db, Files, artery.Crypto, artery.Fetch, artery.Vars, artery.RequestData } fails { artery.BindingError } {
     try { dispatch_inner(req)? } catch {
         artery.BindingError { reason } => {
             let res = err_response(500, "internal", "internal error")

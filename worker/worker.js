@@ -73,6 +73,35 @@ function wrapStatement(stmt, sql = "", rawDB = null) {
 		},
 	});
 }
+function targetFiles(files) {
+	if (!files) return files;
+	return new Proxy(files, {
+		get(target, prop) {
+			if (prop === "put") return async (key, value, opts) => {
+				if (String(key).startsWith("exports/") && takeFault("export-put-error")) throw new Error("forced export put failure");
+				return target.put(key, value, opts);
+			};
+			if (prop === "get") return async (key, opts) => {
+				if (String(key).startsWith("exports/") && takeFault("export-get-error")) throw new Error("forced export get failure");
+				const obj = await target.get(key, opts);
+				if (!obj) return obj;
+				if (String(key).startsWith("exports/") && takeFault("export-readback-corrupt")) {
+					const bytes = new Uint8Array(await obj.arrayBuffer());
+					if (bytes.length) bytes[0] ^= 1;
+					return { key: obj.key, etag: obj.etag, httpMetadata: obj.httpMetadata, size: obj.size, uploaded: obj.uploaded, arrayBuffer: async () => bytes.buffer };
+				}
+				if (String(key).startsWith("exports/") && takeFault("export-readback-missing")) return null;
+				return obj;
+			};
+			if (prop === "delete") return async (key) => {
+				if (String(key).startsWith("exports/") && takeFault("export-delete-error")) throw new Error("forced export delete failure");
+				return target.delete(key);
+			};
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+}
 function instrumentEnv(env) {
 	if (!env.DB) return env;
 	const db = new Proxy(env.DB, {
@@ -83,9 +112,11 @@ function instrumentEnv(env) {
 			return typeof v === "function" ? v.bind(target) : v;
 		},
 	});
+	const files = targetFiles(env.FILES);
 	return new Proxy(env, {
 		get(target, prop) {
 			if (prop === "DB") return db;
+			if (prop === "FILES") return files;
 			const v = Reflect.get(target, prop, target);
 			return typeof v === "function" ? v.bind(target) : v;
 		},
@@ -392,17 +423,29 @@ export default {
 	},
 	async scheduled(event, env, ctx) {
 		envSingleton = env;
+		const cron = String(event.cron ?? "");
+		const job = cron && !cron.startsWith("*/15") ? "export" : "sweep";
+		const nowMs = event.scheduledTime ? new Date(event.scheduledTime).getTime() : Date.now();
+		const nowSec = Math.floor(nowMs / 1000);
+		const nowUs = nowSec * 1000000;
 		try {
-			const res = await app.fetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers: { "x-vupload-internal": String(env.INTERNAL_KEY ?? ""), "x-vupload-now": String(Math.floor(Date.now() / 1000)), "x-vupload-now-us": String(Date.now() * 1000) } }), String(env.VUP_TEST_HOOKS ?? "") === "1" ? instrumentEnv(env) : env, ctx);
+			const res = await app.fetch(new Request(`http://vupload.internal/__internal/${job}`, {
+				method: "POST",
+				headers: {
+					"x-vupload-internal": String(env.INTERNAL_KEY ?? ""),
+					"x-vupload-now": String(nowSec),
+					"x-vupload-now-us": String(nowUs),
+				},
+			}), String(env.VUP_TEST_HOOKS ?? "") === "1" ? instrumentEnv(env) : env, ctx);
 			if (!res.ok) {
 				let detail = "";
 				try { detail = (await res.text()).slice(0, 200); } catch {}
-				throw new Error(`sweep failed with HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+				throw new Error(`${job} failed with HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
 			}
-			await postHeartbeat(env);
+			if (job === "sweep") await postHeartbeat(env);
 		} catch (e) {
-			console.error("vupload sweep failed:", e?.message ?? e);
-			await reportGlitchTip(env, e, { job: "sweep" });
+			console.error(`vupload ${job} failed:`, e?.message ?? e);
+			await reportGlitchTip(env, e, { job });
 			throw e;
 		}
 	},

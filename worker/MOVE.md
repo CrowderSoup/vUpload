@@ -37,6 +37,10 @@ stand-in only.
   deleted since opening to old Postgres and Spaces (copying new R2 objects first, updating/removing
   old Postgres rows, never deleting or overwriting an old Spaces object; deleted files' old objects
   stay in Spaces) and verifies rows and objects afterwards.
+- `restore.mjs` loads a nightly export directory (`exports/latest.json`, manifest and pieces) into
+  an **empty** vUpload D1 database (`--sqlite` or `--d1-id`). It verifies every manifest/piece
+  checksum and row, restores apps/files and `apps_id_seq` from the `sequences` row, and compares
+  every row and the sequence afterwards before reporting success.
 - `cloudflare_probe.mjs` is the short test-deployment-only probe below.
 
 ## Addresses that upload directly from a browser today
@@ -68,6 +72,28 @@ two above. Before cutover replace that Spaces origin by the equivalent R2 CORS r
 
 Do not use `*`; R2 is private and the signed URLs are the authorization. Browser CORS cannot be
 tested against Miniflare; use the probe on a test deployment.
+
+## Nightly export and retention
+
+The Worker has two scheduled triggers: `*/15 * * * *` for the sweep and `0 3 * * *` (UTC) for the
+nightly export. Both internal routes (`/__internal/sweep` and `/__internal/export`) require
+`INTERNAL_KEY`; when it is empty or wrong they answer 404 and the scheduled run fails.
+
+The export follows `vSuite-blood/common/backup/FORMAT.md`: one SQL `INSERT ... SELECT` copies apps,
+files and the `apps_id_seq` state into `export_snapshot_rows` at one consistent point, then pages
+that snapshot into bounded NDJSON pieces (about 1 MiB, a single larger row gets its own piece) under
+`exports/<run>/`. It writes and reads back every piece (size, SHA-256, row count), then the manifest
+(`version: 2`, `row_digest`, `file_sha256`), then `exports/latest.json` (`manifest_sha256`) last. A
+failure before `latest.json` removes that run's partial objects and never replaces the previous
+latest; a failed job fails the scheduled invocation and posts the GlitchTip error. After a
+successful publish, the export's own retention keeps verified runs created in the last 30 days and
+the newest three verified runs, deleting all keys of other old runs together (pieces and manifest)
+and never touching `exports/latest.json` or the app's `sweep` exports exclusion.
+
+`python3 worker/dev/check_export.py` proves the scheduled export with
+`vSuite-blood/common/backup/check_export.py`, including a write arriving between snapshot and
+pieces, multiple pieces, a failed export leaving the previous latest, retention, and restoring the
+export into an empty database with `move/restore.mjs`.
 
 ## R2 key's minimal rights
 

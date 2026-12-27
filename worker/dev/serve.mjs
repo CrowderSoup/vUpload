@@ -49,7 +49,7 @@ const mf = new Miniflare({
 			compatibilityDate: "2026-12-22",
 			manifest,
 			env,
-			triggers: [{ type: "scheduled", schedule: "*/15 * * * *" }],
+			triggers: [{ type: "scheduled", schedule: "*/15 * * * *" }, { type: "scheduled", schedule: "0 3 * * *" }],
 		},
 	}],
 	resourcePersistencePath: state,
