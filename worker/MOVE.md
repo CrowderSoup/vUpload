@@ -1,0 +1,165 @@
+# Moving vUpload from Go/Postgres/Spaces to the Worker/D1/R2
+
+This is the runbook for the one-way move. Nothing here touches production until someone runs it
+against production credentials; the proof and all tests use throwaway Postgres and a local S3
+stand-in only.
+
+## Tools (`worker/move/`)
+
+- `export.mjs` reads old Postgres (apps with key hashes, limits, allowlists, dates; files with exact
+  ids, status, sizes and UTC timestamps to the microsecond; and `apps_id_seq` `last_value`/
+  `is_called`). It never writes raw keys because only hashes exist there.
+- `load.mjs` replaces `apps`/`files` in D1 in repeatable batches, sets `sqlite_sequence` from
+  `apps_id_seq` **last_value/is_called** (never `MAX(id)`), and verifies every row and the sequence
+  before committing locally. A missing/lower sequence or an extra/missing/different row is refused.
+- `copy.mjs` copies Spaces objects to R2 with the same `<app>/<id>` key, content type and bytes.
+  It is restartable and skips objects already present with matching size/etag/type. Run the first
+  pass while the old server runs; run `--prune` on the short second pass after it stops.
+- `verify.mjs` compares every Postgres row by content with D1, checks the apps sequence, and compares
+  every object key in both directions by size, content type and sha256. Anything extra, missing or
+  different prints the difference and exits non-zero (cutover stops).
+- `load.mjs`, `copy.mjs` and `verify.mjs` all read D1 (`--d1-id`/`VUPLOAD_D1_ID` or
+  `--sqlite`/`VUPLOAD_D1_SQLITE`) and refuse once the new Worker has served an app request: the
+  Worker writes D1 `move_guard` on its first `/v1/` request, and there is no force option.
+- `worker/admin/apps.mjs` replaces `vupload apps list|create|update|rotate-key` from the laptop:
+  `VUPLOAD_D1_ID=... node worker/admin/apps.mjs apps list` (via `cf d1 query` and your `cf auth
+  login`), or `--sqlite FILE` locally. Same flags/checks/output; new keys are printed once on stdout
+  and only their sha256 is stored/logged.
+- `cloudflare_probe.mjs` is the short test-deployment-only probe below.
+
+## Addresses that upload directly from a browser today
+
+`vTodo`'s browser code (`vTodo-blood/static/attachments.js` + `apps/attachments/services.py`) is the
+only app that PUTs straight from a browser to vUpload's bucket. Its pages are served at:
+
+- `https://todo.crowder.cloud` (new main address)
+- `https://vtodo.crowdersoup.com` (old address; cached pages, old tabs and PWA shells may still
+  upload from it — `vTodo-blood/port/ADDRESSES.md:248`)
+
+No other app needs a browser CORS origin for vUpload: vHub's browser posts to vHub and the Worker/
+Django server reads vUpload server-side; vJournal and vChat have their own buckets/servers; native
+phones and MCP clients are not browser CORS. The live Spaces CORS rule lives in `crowder-cloud`
+(Terraform/DO console, not this checkout): read it first and keep every real origin it has, plus the
+two above. Before cutover replace that Spaces origin by the equivalent R2 CORS rule, e.g.:
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://todo.crowder.cloud", "https://vtodo.crowdersoup.com"],
+    "AllowedMethods": ["PUT", "GET", "HEAD"],
+    "AllowedHeaders": ["Content-Type", "Range"],
+    "ExposeHeaders": ["ETag", "Content-Length", "Content-Range"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+Do not use `*`; R2 is private and the signed URLs are the authorization. Browser CORS cannot be
+tested against Miniflare; use the probe on a test deployment.
+
+## R2 key's minimal rights
+
+The Worker only signs URLs; clients use them to PUT/GET R2 objects. Create an R2 API token scoped to
+the single bucket `crowdersoup-vupload` with **Object Read & Write** only (no Admin Read/Write, no
+account-wide/other buckets, no Workers/D1 permissions). The Worker's `FILES` R2 binding gets the
+bucket binding from the Worker config. Do not use the account's master key or a user S3 key.
+
+For the migration only, use separate temporary credentials: Spaces read/list/head on the source
+bucket; R2 read/list/head/put/delete on the destination bucket (needed by `copy.mjs --prune` and
+`verify.mjs`). Revoke them after the move; do not put them in the Worker.
+
+## Worker secrets and settings
+
+Set with `wrangler secret put` / `bindings.secret()` (never text or committed files):
+
+- `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` — the scoped R2 token above (presigning).
+- `INTERNAL_KEY` — required secret for the cron's internal sweep call (`x-vupload-internal`);
+  with it empty (or wrong) `/__internal/sweep` answers 404 and the cron fails.
+- `SENTRY_DSN` — optional GlitchTip project `vupload` DSN; sweep failures post one scrubbed error
+  envelope with no request headers/bodies/keys/signed URLs.
+- `HEARTBEAT_SWEEP_URL` — optional GlitchTip heartbeat monitor URL pinged with POST after a
+  successful sweep. A failed sweep posts an error and rejects the scheduled invocation so
+  Cloudflare marks it failed; a heartbeat failure is only logged (successful sweep stays successful).
+
+Non-secret settings: `R2_ENDPOINT` (`https://<account_id>.r2.cloudflarestorage.com`),
+`R2_BUCKET=crowdersoup-vupload`, `R2_REGION=auto`; bindings `DB` (D1 `vupload`) and `FILES` (R2
+bucket). All D1 migrations in `worker/migrations/` (including `0004_move_guard.sql`) must be applied
+with `wrangler d1 migrations apply vupload --remote` before the first load (or on deployment tooling).
+Never set `VUP_TEST_HOOKS` in a deployed Worker; `dev/serve.mjs` sets it only for local tests. Do not
+set `VUP_TEST_HOOKS` in `cloudflare.config.ts`.
+
+Laptop/operator settings: `DATABASE_URL` (read-only role for export), `SPACES_ENDPOINT`,
+`SPACES_REGION`, `SPACES_BUCKET`, `SPACES_ACCESS_KEY_ID`, `SPACES_SECRET_ACCESS_KEY` (read/list);
+`R2_ENDPOINT`, `R2_REGION`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (temporary
+migration token); `VUPLOAD_D1_ID` and `cf auth login` for `load.mjs --d1-id` and admin commands.
+Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only hashes move.
+
+## Order of steps
+
+1. **Prepare** on the new side only: create the R2 bucket, apply the CORS rule above, create the D1
+   database, apply migrations, configure the scoped R2 token and optional GlitchTip secrets, and
+   deploy the private vUpload Worker (service binding; no public route). Do not point any app at it
+   yet. Keep old Spaces and Postgres untouched; note the old Spaces bucket is versioned for 30 days,
+   R2 is not versioned, so rollback depends on leaving old data in place.
+2. **First bulk pass while the old vUpload is still serving:** set `VUPLOAD_D1_ID` to the new D1
+   database id for the commands that read D1, then:
+   - `DATABASE_URL=... node worker/move/export.mjs pass1.json`
+   - `node worker/move/load.mjs pass1.json --d1-id "$VUPLOAD_D1_ID"`
+   - `SPACES_* R2_* node worker/move/copy.mjs --d1-id "$VUPLOAD_D1_ID"`
+   The loader and copier are repeatable; an interrupted copy/load is finished by rerunning it.
+   Uploads/sweeps/deletes during this pass may make this snapshot stale; pass 2 fixes that.
+   Do not pass `--prune` while the old app is live. Do not send any app request to the new Worker
+   yet: the first `/v1/` request records `move_guard` and makes the move/load tools refuse.
+3. **Freeze the old service:** stop the old Go vUpload container (or remove its route/service so it
+   cannot change rows or objects). Apps may show a short upload/download error during the cutover
+   window.
+4. **Short second pass after the old service stops:**
+   - `DATABASE_URL=... node worker/move/export.mjs pass2.json`
+   - `node worker/move/load.mjs pass2.json --d1-id "$VUPLOAD_D1_ID"`
+   - `SPACES_* R2_* node worker/move/copy.mjs --prune --d1-id "$VUPLOAD_D1_ID"`
+   - `DATABASE_URL=... SPACES_* R2_* node worker/move/verify.mjs --d1-id "$VUPLOAD_D1_ID"`
+   `verify.mjs` must exit 0: every app/file row by content, the apps sequence continuing from
+   `last_value/is_called`, and every object key in both directions by size, content type and sha256.
+   If anything is missing/extra/different, stop here: fix/rerun the passes while the old service is
+   frozen and old data is intact. Do not proceed on a failed verification.
+5. **Switch apps:** point vTodo/vHub's `VUPLOAD` service binding at the new Worker and deploy them
+   (existing `VUPLOAD_APP_KEY` values unchanged; vTodo browser uploads continue from the same
+   origins). Check `/healthz`, one upload/complete/download/delete, owner usage/delete, and a
+   scheduled sweep in the new Worker. Only now can new writes begin, and the first `/v1/` request
+   makes the move/load tools refuse to run again.
+6. **After cutover:** keep old Postgres/Spaces read-only for the rollback window; revoke temporary
+   migration credentials; run the Cloudflare probe below on the test deployment before trusting
+   production behavior. Because new writes begin in step 5, `verify.mjs` is a point-in-time check
+   from step 4.
+
+## Rollback
+
+- **Before step 5** (nothing written to the new Worker): restart the old Go vUpload service and
+  point app bindings back to it. Old Postgres and Spaces were never modified, so nothing is lost.
+  The R2/D1 objects can be discarded or left as a stale copy.
+- **After step 5** (new Worker has accepted writes): old Postgres/Spaces do not contain them. There
+  is no reverse move tool; stop new writes, keep both sides frozen and decide manually (or extend
+  `worker/move` for a reverse export/copy). Do not silently point apps back and lose new uploads.
+
+## What only a test on Cloudflare can show
+
+Local Miniflare/R2 S3 does not validate real R2 signed-header enforcement or apply GET response
+overrides, and it has no browser CORS. After Aaron agrees to a test deployment (test Worker/bucket/
+D1, never production), run `worker/move/cloudflare_probe.mjs` with:
+
+```sh
+VUP_PROBE_ALLOW_TEST=1 \
+VUP_PROBE_BASE=https://<test-vupload-worker> \
+VUP_PROBE_KEY=<test-app-key> \
+VUP_PROBE_CORS_ORIGINS=https://todo.crowder.cloud,https://vtodo.crowdersoup.com \
+VUP_PROBE_PLAYWRIGHT=/path/to/playwright/index.mjs \
+VUP_PROBE_CHROME=/path/to/chrome \
+node worker/move/cloudflare_probe.mjs
+```
+
+It checks what only Cloudflare can show: R2 answers 403 for a presigned PUT with the wrong
+Content-Length or Content-Type; a presigned GET honors `response-content-type`,
+`response-content-disposition` and `response-cache-control`; and a real headless browser on each
+allowed web origin can PUT directly (preflight passes), while an origin not on the CORS rule is
+blocked. For the test deployment use a test bucket and test app key; never point the probe at
+production.
