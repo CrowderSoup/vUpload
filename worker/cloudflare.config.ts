@@ -18,6 +18,11 @@ export default defineConfig({
 			R2_REGION: bindings.text(process.env.VUPLOAD_S3_REGION || "auto"),
 			R2_ACCESS_KEY_ID: bindings.secret(),
 			R2_SECRET_ACCESS_KEY: bindings.secret(),
+			// Authenticates the cron trigger's internal sweep call. Empty: that route answers 404 and the cron fails.
+			INTERNAL_KEY: bindings.secret(),
+			// Optional: GlitchTip heartbeat URL for the sweep and the project DSN for sweep error reports.
+			HEARTBEAT_SWEEP_URL: bindings.secret(),
+			SENTRY_DSN: bindings.secret(),
 		},
 	},
 });

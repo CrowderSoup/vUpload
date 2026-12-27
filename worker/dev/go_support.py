@@ -172,7 +172,7 @@ class SimpleResp:
 
 class Worker:
     """The built Blood vUpload Worker via dev/serve.mjs with D1 + an R2 bucket in state."""
-    def __init__(self, state, bucket="vupload-r2"):
+    def __init__(self, state, bucket="vupload-r2", heartbeat_url=None, sentry_dsn=None, sentry_env=None, sentry_release=None, internal_key=None):
         self.state = state
         os.makedirs(self.state, exist_ok=True)
         try: os.unlink(os.path.join(self.state, "ready"))
@@ -180,6 +180,11 @@ class Worker:
         self.port = free_port()
         cfg = {"root": WORKER, "state": self.state, "port": self.port, "bucket": bucket,
                "accessKey": ACCESS, "secretKey": SECRET, "d1Id": "00000000-0000-4000-8000-000000000001"}
+        if heartbeat_url: cfg["heartbeatUrl"] = heartbeat_url
+        if sentry_dsn: cfg["sentryDsn"] = sentry_dsn
+        if sentry_env: cfg["sentryEnvironment"] = sentry_env
+        if sentry_release: cfg["sentryRelease"] = sentry_release
+        if internal_key is not None: cfg["internalKey"] = internal_key
         cfgpath = os.path.join(self.state, f"worker-config-{self.port}.json")
         open(cfgpath, "w").write(json.dumps(cfg))
         self.logpath = os.path.join(self.state, f"worker-{self.port}.log")

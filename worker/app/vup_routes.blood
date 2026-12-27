@@ -563,11 +563,19 @@ fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, artery.Cry
     let is_get: bool = m == "GET" || m == "HEAD"
     let now = now_of(req.clone())
     if is_get && p == "/healthz" { return healthz()? }
-    if m == "POST" && p == "/__internal/sweep" && (req.header("x-vupload-internal") ?? "") == "1" {
-        let n = sweep(now)?
-        let o = JObj.new()
-        o.int("swept", n)
-        return json_response(200, o.done())
+    if m == "POST" && p == "/__internal/sweep" {
+        let want = artery.Vars.get("INTERNAL_KEY") ?? ""
+        let got = req.header("x-vupload-internal") ?? ""
+        if want.len() > 0 && got.len() > 0 {
+            let a = artery.sha256_of(std.bytes.of_str(got))?
+            let b = artery.sha256_of(std.bytes.of_str(want))?
+            if artery.equal(a, b)? {
+                let n = sweep(now)?
+                let o = JObj.new()
+                o.int("swept", n)
+                return json_response(200, o.done())
+            }
+        }
     }
     let known = (m == "POST" && p == "/v1/uploads")
         || ((is_get || m == "DELETE" || m == "POST") && p.starts_with("/v1/files/"))

@@ -140,6 +140,80 @@ async function presign(payload) {
 	return `${url.origin}${url.pathname}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
+
+async function postHeartbeat(env) {
+	const url = env.HEARTBEAT_SWEEP_URL;
+	if (!url) return;
+	try {
+		const res = await fetch(url, { method: "POST", signal: AbortSignal.timeout(5000) });
+		if (res.status >= 300) console.error("vupload sweep heartbeat answered", res.status);
+	} catch (e) {
+		console.error("vupload sweep heartbeat failed:", e?.name ?? "Error");
+	}
+}
+
+function stackFrames(stack) {
+	if (!stack) return [];
+	const frames = [];
+	for (const line of String(stack).split("\n").slice(1, 20)) {
+		const m = /^\s*at\s+(?:(.*?)\s+\()?(.*?):(\d+):(\d+)\)?$/.exec(line);
+		if (m) frames.push({ function: m[1] || "<anonymous>", filename: m[2], lineno: Number(m[3]), colno: Number(m[4]), in_app: false });
+	}
+	return frames.reverse();
+}
+
+// Sentry/GlitchTip envelope: one error event, never request headers, bodies, keys or signed URLs.
+async function reportGlitchTip(env, err, tags = {}) {
+	const dsn = env.SENTRY_DSN;
+	if (!dsn) return;
+	try {
+		const u = new URL(dsn);
+		const key = decodeURIComponent(u.username || "");
+		const project = u.pathname.replace(/^\/+/, "").split("/")[0];
+		if (!key || !project) throw new Error("invalid SENTRY_DSN");
+		const endpoint = `${u.protocol}//${u.host}/api/${project}/envelope/`;
+		const eventId = crypto.randomUUID().replaceAll("-", "");
+		const message = String(err?.message ?? err ?? "sweep failed");
+		const event = {
+			event_id: eventId,
+			timestamp: Date.now() / 1000,
+			platform: "javascript",
+			level: "error",
+			logger: "vupload",
+			environment: env.SENTRY_ENVIRONMENT || "production",
+			...(env.SENTRY_RELEASE ? { release: env.SENTRY_RELEASE } : {}),
+			server_name: "vupload",
+			message: { formatted: message },
+			exception: {
+				values: [{
+					type: err?.name || "Error",
+					value: message,
+					...(err?.stack ? { stacktrace: { frames: stackFrames(err.stack) } } : {}),
+				}],
+			},
+			tags: { service: "vupload", ...tags },
+			sdk: { name: "vupload-worker", version: "0.1.0" },
+		};
+		const envelope = [
+			JSON.stringify({ event_id: eventId, sent_at: new Date().toISOString() }),
+			JSON.stringify({ type: "event" }),
+			JSON.stringify(event),
+		].join("\n") + "\n";
+		const res = await fetch(endpoint, {
+			method: "POST",
+			headers: {
+				"content-type": "application/x-sentry-envelope",
+				"x-sentry-auth": `Sentry sentry_version=7, sentry_client=vupload-worker/0.1, sentry_key=${key}`,
+			},
+			body: envelope,
+			signal: AbortSignal.timeout(5000),
+		});
+		if (res.status >= 300) console.error("vupload glitchtip report answered", res.status);
+	} catch (e) {
+		console.error("vupload glitchtip report failed:", e?.name ?? "Error");
+	}
+}
+
 installOutboundFetch({
 	timeoutMs: 20_000,
 	before: async (input, init) => {
@@ -253,10 +327,17 @@ export default {
 	async scheduled(event, env, ctx) {
 		envSingleton = env;
 		try {
-			const res = await app.fetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers: { "x-vupload-internal": "1", "x-vupload-now": String(Math.floor(Date.now() / 1000)), "x-vupload-now-us": String(Date.now() * 1000) } }), String(env.VUP_TEST_HOOKS ?? "") === "1" ? instrumentEnv(env) : env, ctx);
-			if (res.status >= 500) console.error("vupload sweep answered", res.status);
+			const res = await app.fetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers: { "x-vupload-internal": String(env.INTERNAL_KEY ?? ""), "x-vupload-now": String(Math.floor(Date.now() / 1000)), "x-vupload-now-us": String(Date.now() * 1000) } }), String(env.VUP_TEST_HOOKS ?? "") === "1" ? instrumentEnv(env) : env, ctx);
+			if (!res.ok) {
+				let detail = "";
+				try { detail = (await res.text()).slice(0, 200); } catch {}
+				throw new Error(`sweep failed with HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+			}
+			await postHeartbeat(env);
 		} catch (e) {
 			console.error("vupload sweep failed:", e?.message ?? e);
+			await reportGlitchTip(env, e, { job: "sweep" });
+			throw e;
 		}
 	},
 };

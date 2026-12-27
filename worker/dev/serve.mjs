@@ -34,6 +34,11 @@ const env = {
 	R2_ACCESS_KEY_ID: { type: "text", value: cfg.accessKey },
 	R2_SECRET_ACCESS_KEY: { type: "text", value: cfg.secretKey },
 	VUP_TEST_HOOKS: { type: "text", value: cfg.testHooks === false ? "0" : "1" },
+	INTERNAL_KEY: { type: "text", value: cfg.internalKey ?? "test-internal" },
+	...(cfg.heartbeatUrl ? { HEARTBEAT_SWEEP_URL: { type: "text", value: cfg.heartbeatUrl } } : {}),
+	...(cfg.sentryDsn ? { SENTRY_DSN: { type: "text", value: cfg.sentryDsn } } : {}),
+	...(cfg.sentryEnvironment ? { SENTRY_ENVIRONMENT: { type: "text", value: cfg.sentryEnvironment } } : {}),
+	...(cfg.sentryRelease ? { SENTRY_RELEASE: { type: "text", value: cfg.sentryRelease } } : {}),
 };
 const mf = new Miniflare({
 	host: "127.0.0.1",
