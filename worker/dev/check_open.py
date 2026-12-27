@@ -40,6 +40,8 @@ def main():
         ok("sweep does nothing before open", rs.status == 200 and rs.json.get("outcome") == "ok"
            and rows("SELECT 1 FROM files WHERE id=?", (fid,)) and s3.head(f"vtodo/{fid}").status == 200,
            (rs.status, rs.body[:200]))
+        ropt = w.request("OPTIONS", "/v1/uploads")
+        ok("unopened /v1 answers 503 for other methods too", ropt.status == 503 and (ropt.header("retry-after") or "").isdigit(), ropt.status)
         rh = w.request("GET", "/healthz")
         ok("healthz still works before open", rh.status == 200 and rh.json == {"status": "ok"}, (rh.status, rh.body[:100]))
         # open.mjs must run verify; with verify impossible (no old database configured) it refuses and stays closed.

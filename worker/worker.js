@@ -356,17 +356,17 @@ async function handle(request, env, ctx) {
 	headers.set("x-vupload-now-us", String(Date.now() * 1000));
 	const url = new URL(request.url);
 	if (hooks && url.pathname.startsWith("/__internal/test/")) return testControl(request, url);
+	if (url.pathname.startsWith("/v1/") && !(await isOpened(env))) {
+		return new Response(JSON.stringify({ error: { code: "unavailable", message: "vUpload is not open yet" } }) + "\n", {
+			status: 503,
+			headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
+		});
+	}
 	const knownMethod = request.method === "GET" || request.method === "HEAD" || request.method === "POST" || request.method === "PUT" || request.method === "PATCH" || request.method === "DELETE";
 	if (!knownMethod) {
 		return new Response(JSON.stringify({ error: { code: "not_found", message: "no such endpoint" } }) + "\n", {
 			status: 404,
 			headers: { "content-type": "application/json", "cache-control": "no-store" },
-		});
-	}
-	if (url.pathname.startsWith("/v1/") && !(await isOpened(env))) {
-		return new Response(JSON.stringify({ error: { code: "unavailable", message: "vUpload is not open yet" } }) + "\n", {
-			status: 503,
-			headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
 		});
 	}
 	let response;
