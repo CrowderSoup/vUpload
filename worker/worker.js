@@ -7,6 +7,7 @@ import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
 let envSingleton = null;
 const counters = { r2Read: 0, r2Head: 0, r2DeleteCalls: 0, r2DeleteKeys: 0, d1Statements: 0 };
 const gates = new Map();
+const faults = new Map();
 
 function wrapStatement(stmt) {
 	return new Proxy(stmt, {
@@ -45,6 +46,12 @@ function testControl(request, url) {
 	}
 	if (p === "/__internal/test/reset") {
 		for (const k of Object.keys(counters)) counters[k] = 0;
+		return new Response("ok");
+	}
+	if (p === "/__internal/test/fault") {
+		const name = url.searchParams.get("name") ?? "";
+		const count = Number(url.searchParams.get("count") ?? 1);
+		if (count > 0) faults.set(name, count); else faults.delete(name);
 		return new Response("ok");
 	}
 	if (p === "/__internal/test/gate") {
@@ -158,6 +165,19 @@ installOutboundFetch({
 				counters.r2DeleteCalls += 1;
 				counters.r2DeleteKeys += 1;
 				await envSingleton.FILES.delete(key);
+				return new Response(null, { status: 204 });
+			}
+			if (url.pathname === "/delete-many") {
+				const raw = init?.body ? await new Response(init.body).text() : (typeof input === "string" || input instanceof URL ? "" : await input.text());
+				const keys = JSON.parse(raw || "[]");
+				if (Array.isArray(keys) && keys.length > 0) {
+					if (keys.length > 1000) return new Response("too many keys", { status: 400 });
+					counters.r2DeleteCalls += 1;
+					counters.r2DeleteKeys += keys.length;
+					const n = faults.get("delete-many") ?? 0;
+					if (n > 0) { faults.set("delete-many", n - 1); return new Response("forced r2 delete failure", { status: 500 }); }
+					await envSingleton.FILES.delete(keys);
+				}
 				return new Response(null, { status: 204 });
 			}
 			counters.r2Read += 1;

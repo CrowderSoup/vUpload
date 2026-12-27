@@ -410,43 +410,58 @@ fn usage(req: artery.Request, app: App, raw_owner: str) -> artery.Response needs
     json_response(200, o.done())
 }
 
-fn delete_locked_by_id(app: App, file_id: str) -> bool needs { Db, artery.Fetch, artery.Vars } fails { artery.BindingError } {
-    let f = match get_file_for_app(app.clone(), file_id)? {
-        .Some(f) => f,
-        .None => return false,
-    };
-    let key = "${f.app_name}/${f.id}"
-    pause_point("owner.locked")
-    r2_delete(key)?
-    pause_point("owner.after_object")
-    let del = Db.run("DELETE FROM files WHERE id = ? AND app_id = ?", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
-    del.changes > 0
+pub const DELETE_BATCH: i64 = 1000
+
+fn claim_owner_batch(app: App, owner: str, token: str, until: i64, now_us: i64) -> Vec<str> needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("INSERT OR REPLACE INTO file_locks (file_id, file_key, token, until, mark_pending) SELECT f.id, a.name || '/' || f.id, ?, ?, 1 FROM files f JOIN apps a ON a.id = f.app_id WHERE f.app_id = ? AND f.owner = ? AND NOT EXISTS (SELECT 1 FROM file_locks l WHERE l.file_id = f.id AND l.until > ?) ORDER BY f.created_at LIMIT ? RETURNING file_key", [
+        vsuite.text(token), vsuite.int(until), vsuite.int(app.id), vsuite.text(owner), vsuite.int(now_us), vsuite.int(DELETE_BATCH),
+    ])?
+    let keys: Vec<str> = []
+    for r in rows {
+        let k = r.text("file_key")
+        if k.len() > 0 { keys.push(k) }
+    }
+    keys
 }
 
-fn delete_one_locked(app: App, file_id: str, now: i64) -> bool needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
-    let .Some(token) = acquire_lock(file_id.clone(), now)? else {
-        fail artery.BindingError { binding: "lock", reason: "timed out waiting for file lock" }
-    };
-    let result: Result<bool, artery.BindingError> = try {
-        .Ok(delete_locked_by_id(app.clone(), file_id.clone())?)
-    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
-    let _ = try { release_lock(file_id.clone(), token.clone())?; true } catch { artery.BindingError { .. } => false };
-    match result {
-        .Ok(b) => b,
-        .Err(e) => fail e,
+fn claim_sweep_batch(token: str, until: i64, now_us: i64, cutoff: str) -> Vec<str> needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("INSERT OR REPLACE INTO file_locks (file_id, file_key, token, until, mark_pending) SELECT f.id, a.name || '/' || f.id, ?, ?, 0 FROM files f JOIN apps a ON a.id = f.app_id WHERE f.status = 'pending' AND f.created_at < ? AND NOT EXISTS (SELECT 1 FROM file_locks l WHERE l.file_id = f.id AND l.until > ?) ORDER BY f.created_at LIMIT ? RETURNING file_key", [
+        vsuite.text(token), vsuite.int(until), vsuite.text(cutoff), vsuite.int(now_us), vsuite.int(DELETE_BATCH),
+    ])?
+    let keys: Vec<str> = []
+    for r in rows {
+        let k = r.text("file_key")
+        if k.len() > 0 { keys.push(k) }
     }
+    keys
+}
+
+fn delete_locks_by_token(token: str) needs { Db } fails { artery.BindingError } {
+    let _ = Db.run("DELETE FROM file_locks WHERE token = ?", [vsuite.text(token)])?
 }
 
 fn delete_owner(req: artery.Request, app: App, raw_owner: str, now: i64) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     let owner = decode_owner(raw_owner)
     if !valid_owner(owner.clone()) { return err_response(400, "invalid_request", "invalid owner") }
+    let token = vsuite.new_id()?
+    let until = now + LOCK_LEASE_US
     let deleted: i64 = 0
     while true {
-        let rows = Db.query("SELECT id FROM files WHERE app_id = ? AND owner = ? ORDER BY created_at LIMIT 200", [vsuite.int(app.id), vsuite.text(owner.clone())])?
-        if rows.len() == 0 { break }
-        for r in rows {
-            let file_id = r.text("id")
-            if delete_one_locked(app.clone(), file_id, now)? { deleted += 1 }
+        let keys = claim_owner_batch(app.clone(), owner.clone(), token.clone(), until, now)?
+        if keys.len() == 0 { break }
+        pause_point("owner.locked")
+        let result: Result<i64, artery.BindingError> = try {
+            r2_delete_many(keys)?
+            pause_point("owner.after_object")
+            let del = Db.query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id", [vsuite.text(token.clone())])?
+            .Ok(del.len().to_i64())
+        } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
+        match result {
+            .Ok(n) => { deleted += n }
+            .Err(e) => {
+                let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+                fail e
+            }
         }
     }
     let o = JObj.new()
@@ -457,40 +472,27 @@ fn delete_owner(req: artery.Request, app: App, raw_owner: str, now: i64) -> arte
     res
 }
 
-fn sweep_locked(file_id: str, cutoff: str) -> bool needs { Db, artery.Fetch, artery.Vars } fails { artery.BindingError } {
-    let rows = Db.query("SELECT f.id, a.name AS app_name FROM files f JOIN apps a ON a.id = f.app_id WHERE f.id = ? AND f.status = 'pending' AND f.created_at < ?", [vsuite.text(file_id.clone()), vsuite.text(cutoff.clone())])?
-    if rows.len() == 0 { return false }
-    let key = "${rows[0].text("app_name")}/${file_id}"
-    pause_point("sweep.locked")
-    r2_delete(key)?
-    pause_point("sweep.after_object")
-    let del = Db.run("DELETE FROM files WHERE id = ? AND status = 'pending'", [vsuite.text(file_id)])?
-    del.changes > 0
-}
-
-fn sweep_one_locked(file_id: str, now: i64, cutoff: str) -> bool needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
-    let .Some(token) = acquire_lock(file_id.clone(), now)? else {
-        fail artery.BindingError { binding: "lock", reason: "timed out waiting for file lock" }
-    };
-    let result: Result<bool, artery.BindingError> = try {
-        .Ok(sweep_locked(file_id.clone(), cutoff.clone())?)
-    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
-    let _ = try { release_lock(file_id.clone(), token.clone())?; true } catch { artery.BindingError { .. } => false };
-    match result {
-        .Ok(b) => b,
-        .Err(e) => fail e,
-    }
-}
-
 fn sweep(now: i64) -> i64 needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let token = vsuite.new_id()?
+    let until = now + LOCK_LEASE_US
     let deleted: i64 = 0
     let cutoff = iso_us_fixed(now - PENDING_TTL_US)
     while true {
-        let rows = Db.query("SELECT id FROM files WHERE status = 'pending' AND created_at < ? ORDER BY created_at LIMIT 200", [vsuite.text(cutoff.clone())])?
-        if rows.len() == 0 { break }
-        for r in rows {
-            let file_id = r.text("id")
-            if sweep_one_locked(file_id, now, cutoff.clone())? { deleted += 1 }
+        let keys = claim_sweep_batch(token.clone(), until, now, cutoff.clone())?
+        if keys.len() == 0 { break }
+        pause_point("sweep.locked")
+        let result: Result<i64, artery.BindingError> = try {
+            r2_delete_many(keys)?
+            pause_point("sweep.after_object")
+            let del = Db.query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id", [vsuite.text(token.clone())])?
+            .Ok(del.len().to_i64())
+        } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
+        match result {
+            .Ok(n) => { deleted += n }
+            .Err(e) => {
+                let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+                fail e
+            }
         }
     }
     deleted
