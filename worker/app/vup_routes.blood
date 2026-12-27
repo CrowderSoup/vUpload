@@ -197,7 +197,7 @@ fn presign_get(key: str, ttl: i64, ctype: str, disposition: str) -> Option<str> 
     presign(o.done())?
 }
 
-fn create_upload(req: artery.Request, app: App, now: i64) -> artery.Response needs { Db, artery.Crypto, artery.Fetch } fails { artery.BindingError } {
+fn create_upload(req: artery.Request, app: App, now: i64) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     let req_json = match parse_upload_req(req.text()) {
         .Ok(v) => v,
         .Err(msg) => return err_response(400, "invalid_request", msg),
@@ -218,6 +218,7 @@ fn create_upload(req: artery.Request, app: App, now: i64) -> artery.Response nee
     if size > app.max_file_bytes {
         return err_response(413, "file_too_large", "files are limited to ${app.max_file_bytes} bytes")
     }
+    pause_point("create.before_insert")
     let id = vsuite.new_id()?
     let created = iso_us_fixed(now)
     let ins = Db.run("INSERT INTO files (id, app_id, owner, filename, content_type, size, status, created_at) SELECT ?, ?, ?, ?, ?, ?, 'pending', ? WHERE (SELECT COALESCE(SUM(size), 0) FROM files WHERE app_id = ? AND owner = ?) + ? <= ?", [
@@ -357,6 +358,30 @@ fn download_url(req: artery.Request, app: App, raw_id: str, now: i64) -> artery.
     }
 }
 
+fn restore_file_row(f: FileRow) -> bool needs { Db } {
+    try {
+        let _ = Db.run("INSERT OR REPLACE INTO files (id, app_id, owner, filename, content_type, size, status, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))", [
+            vsuite.text(f.id.clone()), vsuite.int(f.app_id), vsuite.text(f.owner.clone()), vsuite.text(f.filename.clone()),
+            vsuite.text(f.content_type.clone()), vsuite.int(f.size), vsuite.text(f.status.clone()),
+            vsuite.text(f.created_at.clone()), vsuite.text(f.completed_at.clone()),
+        ])?
+        true
+    } catch { artery.BindingError { .. } => false }
+}
+
+fn restore_pending_rows(rows: Vec<artery.Row>) needs { Db } {
+    for r in rows {
+        let _ = try {
+            let _ = Db.run("INSERT OR REPLACE INTO files (id, app_id, owner, filename, content_type, size, status, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)", [
+                vsuite.text(r.text("id")), vsuite.int(r.int("app_id")), vsuite.text(r.text("owner")),
+                vsuite.text(r.text("filename")), vsuite.text(r.text("content_type")), vsuite.int(r.int("size")),
+                vsuite.text(r.text("created_at")),
+            ])?
+            true
+        } catch { artery.BindingError { .. } => false }
+    }
+}
+
 fn delete_locked(app: App, file_id: str) -> artery.Response needs { Db, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     let f = match get_file_for_app(app.clone(), file_id)? {
         .Some(f) => f,
@@ -364,10 +389,24 @@ fn delete_locked(app: App, file_id: str) -> artery.Response needs { Db, artery.F
     }
     let key = "${f.app_name}/${f.id}"
     pause_point("delete.locked")
-    r2_delete(key)?
-    pause_point("delete.after_object")
-    let _ = Db.run("DELETE FROM files WHERE id = ? AND app_id = ?", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
-    no_content()
+    // Remove the row first: the guard trigger blocks this after close before any R2 object is
+    // deleted, so a row still referenced never loses its bytes. The delete trigger drops its lock.
+    let del = Db.query("DELETE FROM files WHERE id = ? AND app_id = ? RETURNING id", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
+    if del.len() != 1 { return err_response(404, "not_found", "no such file") }
+    let removed: Result<bool, artery.BindingError> = try {
+        r2_delete(key)?
+        .Ok(true)
+    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) }
+    match removed {
+        .Ok(_) => {
+            pause_point("delete.after_object")
+            no_content()
+        },
+        .Err(e) => {
+            let _ = restore_file_row(f.clone())
+            fail e
+        },
+    }
 }
 
 fn delete_file(req: artery.Request, app: App, raw_id: str, now: i64) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
@@ -457,23 +496,6 @@ fn valid_sweep_key(key: str) -> bool {
     valid_file_id(parts[1].clone()) is .Some(_)
 }
 
-fn recheck_sweep_batch(token: str, now_us: i64, cutoff: str) -> Vec<str> needs { Db } fails { artery.BindingError } {
-    let rows = Db.query("/* sweep-recheck */ SELECT f.id AS id, a.name || '/' || f.id AS file_key, f.status AS status, f.created_at AS created_at FROM file_locks l JOIN files f ON f.id = l.file_id JOIN apps a ON a.id = f.app_id WHERE l.token = ? AND l.until > ? ORDER BY f.id", [
-        vsuite.text(token), vsuite.int(now_us),
-    ])?
-    let out: Vec<str> = []
-    for r in rows {
-        let k = r.text("file_key")
-        let st = r.text("status")
-        let created = r.text("created_at")
-        if st != "pending" || created >= cutoff || !valid_sweep_key(k.clone()) {
-            fail artery.BindingError { binding: "sweep", reason: "sweep recheck found an odd locked row" }
-        }
-        out.push(k)
-    }
-    out
-}
-
 fn delete_locks_by_token(token: str) needs { Db } fails { artery.BindingError } {
     let _ = Db.run("DELETE FROM file_locks WHERE token = ?", [vsuite.text(token)])?
 }
@@ -487,17 +509,24 @@ fn delete_owner(req: artery.Request, app: App, raw_owner: str, now: i64) -> arte
     while true {
         let keys = claim_owner_batch(app.clone(), owner.clone(), token.clone(), until, now)?
         if keys.len() == 0 { break }
+        let n_batch = keys.len().to_i64()
         pause_point("owner.locked")
+        // Delete the rows first (guard trigger refuses after close, before any object is deleted);
+        // the delete trigger drops their locks. On R2 failure the rows are restored as pending.
+        let rows: Vec<artery.Row> = Db.query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id, app_id, owner, filename, content_type, size, status, created_at, completed_at", [vsuite.text(token.clone())])?
+        if rows.len().to_i64() != n_batch {
+            restore_pending_rows(rows)
+            fail artery.BindingError { binding: "delete", reason: "owner delete removed ${rows.len()} rows for ${n_batch} claimed keys" }
+        }
         let result: Result<i64, artery.BindingError> = try {
             r2_delete_many(keys)?
             pause_point("owner.after_object")
-            let del = Db.query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id", [vsuite.text(token.clone())])?
-            .Ok(del.len().to_i64())
+            .Ok(rows.len().to_i64())
         } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
         match result {
             .Ok(n) => { deleted += n }
             .Err(e) => {
-                let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+                restore_pending_rows(rows)
                 fail e
             }
         }
@@ -546,37 +575,47 @@ fn sweep(now: i64) -> i64 needs { Db, artery.Crypto, artery.Fetch, artery.Vars }
             fail artery.BindingError { binding: "sweep", reason: "sweep claimed a key outside the listed app prefixes" }
         }
         pause_point("sweep.locked")
-        // Ask again right before deleting: every claimed key must still be a locked, pending, expired row.
-        let checked_res: Result<Vec<str>, artery.BindingError> = try {
-            .Ok(recheck_sweep_batch(token.clone(), now, cutoff.clone())?)
+        // Ask again and delete the rows in one statement right before touching bytes: each returned
+        // row is exactly one deleted pending, expired, claimed row; the delete trigger removes its
+        // lock. The guard trigger blocks this after close before any R2 object is deleted.
+        let got: Result<Vec<artery.Row>, artery.BindingError> = try {
+            .Ok(Db.query("/* sweep-recheck */ DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id, app_id, owner, filename, content_type, size, status, created_at, completed_at", [vsuite.text(token.clone())])?)
         } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
-        let checked: Vec<str> = match checked_res {
+        let rows: Vec<artery.Row> = match got {
             .Ok(v) => v,
             .Err(e) => {
                 let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
                 fail e
             }
         };
-        if checked.len() != keys.len() {
+        if rows.len() != keys.len() {
+            restore_pending_rows(rows)
             let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
-            fail artery.BindingError { binding: "sweep", reason: "sweep recheck returned ${checked.len()} rows for ${keys.len()} claimed keys; refusing" }
+            fail artery.BindingError { binding: "sweep", reason: "sweep recheck returned ${rows.len()} rows for ${keys.len()} claimed keys; refusing" }
         }
-        for k in keys.clone() {
-            if !checked.contains(k) {
-                let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
-                fail artery.BindingError { binding: "sweep", reason: "sweep recheck no longer matches the claimed keys; refusing" }
+        let mut_bad_row: bool = false
+        for r in rows.clone() {
+            let rid = r.text("id")
+            let matched = false
+            for k in keys.clone() {
+                if k.ends_with("/${rid}") && valid_sweep_key(k) { matched = true }
             }
+            if !matched || r.text("status") != "pending" || r.text("created_at") >= cutoff { mut_bad_row = true }
+        }
+        if mut_bad_row {
+            restore_pending_rows(rows)
+            let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+            fail artery.BindingError { binding: "sweep", reason: "sweep recheck found an odd locked row" }
         }
         let result: Result<i64, artery.BindingError> = try {
             r2_delete_many(keys)?
             pause_point("sweep.after_object")
-            let del = Db.query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id", [vsuite.text(token.clone())])?
-            .Ok(del.len().to_i64())
+            .Ok(rows.len().to_i64())
         } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
         match result {
             .Ok(n) => { deleted += n; planned += n_batch }
             .Err(e) => {
-                let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+                restore_pending_rows(rows)
                 fail e
             }
         }
@@ -725,6 +764,13 @@ fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, Files, art
 pub fn vup_dispatch(req: artery.Request) -> artery.Response needs { Db, Files, artery.Crypto, artery.Fetch, artery.Vars, artery.RequestData } fails { artery.BindingError } {
     try { dispatch_inner(req)? } catch {
         artery.BindingError { reason } => {
+            if reason.contains("app is closed") {
+                // A database guard trigger refused a write that passed the Worker check before close.
+                let res = err_response(503, "unavailable", "vUpload is closed")
+                res.headers.set("retry-after", "60")
+                res.log = "vupload closed: ${reason}"
+                return res
+            }
             let res = err_response(500, "internal", "internal error")
             res.log = "vupload request failed: ${reason}"
             res

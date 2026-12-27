@@ -151,6 +151,33 @@ export function parseCfD1Output(raw) {
 	return item.results;
 }
 
+export function parseCfD1BatchOutput(raw, expected) {
+	if (typeof raw !== "string" || raw.trim() === "") {
+		throw new Error("cf d1 raw --batch returned no output (refusing to treat it as no rows)");
+	}
+	let out;
+	try {
+		out = JSON.parse(raw);
+	} catch (e) {
+		throw new Error("cf d1 raw --batch output is not one JSON document: " + (e?.message ?? e));
+	}
+	if (!Array.isArray(out) || out.length !== expected) {
+		throw new Error(`cf d1 raw --batch output has an unexpected shape (expected ${expected} result items)`);
+	}
+	for (const item of out) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) {
+			throw new Error("cf d1 raw --batch result item is not an object");
+		}
+		if (item.success !== true) {
+			throw new Error("cf d1 raw --batch result was not successful");
+		}
+		if (!item.results || typeof item.results !== "object" || !Array.isArray(item.results.rows)) {
+			throw new Error("cf d1 raw --batch result has no rows array");
+		}
+	}
+	return out;
+}
+
 export function openD1(flags) {
 	const sqlite = flags.sqlite || process.env.VUPLOAD_D1_SQLITE;
 	const d1Id = flags["d1-id"] || process.env.VUPLOAD_D1_ID;
@@ -173,6 +200,17 @@ export function openD1(flags) {
 						throw e;
 					}
 				},
+				batch(statements) {
+					if (!Array.isArray(statements) || statements.length === 0) throw new Error("empty D1 batch");
+					db.exec("BEGIN IMMEDIATE");
+					try {
+						for (const sql of statements) db.exec(String(sql));
+						db.exec("COMMIT");
+					} catch (e) {
+						try { db.exec("ROLLBACK"); } catch {}
+						throw e;
+					}
+				},
 				close() { db.close(); },
 			};
 		});
@@ -187,12 +225,24 @@ export function openD1(flags) {
 			if (r.status !== 0) throw new Error("cf d1 query failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status ?? r.signal}`));
 			return parseCfD1Output(r.stdout);
 		};
+		const runBatch = (statements) => {
+			if (!Array.isArray(statements) || statements.length === 0) throw new Error("empty D1 batch");
+			const batch = statements.map((sql) => ({ sql: String(sql) }));
+			const r = spawnSync("npx", ["--no-install", "cf", "d1", "raw", d1Id, "--batch", JSON.stringify(batch)], {
+				encoding: "utf8",
+				maxBuffer: 512 * 1024 * 1024,
+			});
+			if (r.error) throw new Error("cf d1 raw --batch failed: " + r.error.message);
+			if (r.status !== 0) throw new Error("cf d1 raw --batch failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status ?? r.signal}`));
+			return parseCfD1BatchOutput(r.stdout, statements.length);
+		};
 		return Promise.resolve({
 			kind: "remote",
 			query: run,
 			exec(sql) { run(sql); },
 			tryExec(sql) { try { run(sql); return null; } catch (e) { return String(e?.message ?? e); } },
 			transaction(fn) { return fn(); },
+			batch: runBatch,
 			close() {},
 		});
 	}

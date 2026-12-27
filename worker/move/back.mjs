@@ -39,11 +39,28 @@ const APP_FIELDS = ["id", "name", "key_hash", "max_file_bytes", "max_owner_bytes
 const sameApp = (a, b) => sameAppJson(a, b);
 function sameAppJson(a, b) { return APP_FIELDS.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k])); }
 
-function stateSignature(apps, files, entries) {
+function stateSignature(apps, files, refs) {
 	const a = [...apps.values()].sort((x, y) => x.id - y.id);
 	const f = [...files.values()].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
-	const e = [...entries].map((x) => ({ key: x.key, size: Number(x.size), etag: String(x.etag ?? "") })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : x.size - y.size || (x.etag < y.etag ? -1 : x.etag > y.etag ? 1 : 0)));
+	const e = Object.keys(refs).sort().map((key) => {
+		const o = refs[key];
+		return { key, size: o ? Number(o.size) : null, etag: o ? String(o.etag ?? "") : "" };
+	});
 	return JSON.stringify({ apps: a, files: f, objects: e });
+}
+
+// Objects the database names, not an R2 bucket listing: an object written after closing that no
+// apps/files row names (or a leftover upload object) never matters to the copy back.
+async function referencedObjectState(cur) {
+	const refs = {};
+	for (const f of cur.files.values()) {
+		const name = cur.apps.get(f.app_id)?.name;
+		if (!name) continue;
+		const key = `${name}/${f.id}`;
+		const h = await newStore.head(key);
+		refs[key] = h ? { size: Number(h.size), etag: String(h.etag ?? "") } : null;
+	}
+	return refs;
 }
 
 async function plan() {
@@ -74,14 +91,13 @@ async function plan() {
 
 	const oldEntries = await oldStore.list();
 	const oldKeys = new Set(oldEntries.map((e) => e.key));
-	const newEntries = await newStore.list();
-	const newKeys = new Set(newEntries.map((e) => e.key));
-	const planSignature = stateSignature(cur.apps, cur.files, newEntries);
+	const refs = await referencedObjectState(cur);
+	const planSignature = stateSignature(cur.apps, cur.files, refs);
 	const objectsToCopy = [];
 	for (const f of cur.files.values()) {
 		const name = appName.get(f.app_id);
 		const key = `${name}/${f.id}`;
-		const inNew = newKeys.has(key), inOld = oldKeys.has(key);
+		const inNew = Boolean(refs[key]), inOld = oldKeys.has(key);
 		if (f.status === "ready" && !inNew) die(`ready file ${f.id} has no object ${key} in R2; refusing to go back`);
 		if (!inNew) continue;
 		const n = await newStore.get(key);
@@ -130,8 +146,8 @@ for (const o of p.objectsToCopy) {
 // while the API is closed) must not be missed: recheck before changing old Postgres.
 {
 	const curNow = d1State();
-	const newNow = await newStore.list();
-	if (stateSignature(curNow.apps, curNow.files, newNow) !== p.planSignature) {
+	const refsNow = await referencedObjectState(curNow);
+	if (stateSignature(curNow.apps, curNow.files, refsNow) !== p.planSignature) {
 		d1.close();
 		die("new vUpload state changed after planning (a late upload arrived); no old Postgres rows were changed; run back again");
 	}
@@ -173,15 +189,23 @@ for (const f of cur2.files.values()) {
 for (const id of pgFiles2.keys()) if (!cur2.files.has(id)) problems.push(`old Postgres has extra file ${id}`);
 const oldAfter = new Set((await oldStore.list()).map((e) => e.key));
 for (const k of p.oldKeys) if (!oldAfter.has(k)) problems.push(`old Spaces object ${k} disappeared`);
-const newAfter = await newStore.list();
 let checked = 0;
-for (const e of newAfter) {
-	if (!oldAfter.has(e.key)) { problems.push(`old Spaces missing object ${e.key}`); continue; }
-	const o = await oldStore.get(e.key), n = await newStore.get(e.key);
-	if (!o || !n) { problems.push(`object ${e.key} disappeared during verification`); continue; }
-	if (o.bytes.length !== n.bytes.length) problems.push(`object ${e.key} size differs`);
-	if (o.contentType !== n.contentType) problems.push(`object ${e.key} type differs`);
-	if (sha256Hex(o.bytes) !== sha256Hex(n.bytes)) problems.push(`object ${e.key} sha256 differs`);
+const checkedKeys = new Set();
+for (const f of cur2.files.values()) {
+	const key = `${f.app_name}/${f.id}`;
+	if (checkedKeys.has(key)) continue;
+	checkedKeys.add(key);
+	const n = await newStore.get(key);
+	if (!n) {
+		if (f.status === "ready") problems.push(`ready file ${f.id} has no object ${key} in R2 during verification`);
+		continue;
+	}
+	if (!oldAfter.has(key)) { problems.push(`old Spaces missing object ${key}`); continue; }
+	const o = await oldStore.get(key);
+	if (!o) { problems.push(`object ${key} disappeared during verification`); continue; }
+	if (o.bytes.length !== n.bytes.length) problems.push(`object ${key} size differs`);
+	if (o.contentType !== n.contentType) problems.push(`object ${key} type differs`);
+	if (sha256Hex(o.bytes) !== sha256Hex(n.bytes)) problems.push(`object ${key} sha256 differs`);
 	checked++;
 }
 for (const f of cur2.files.values()) {

@@ -33,17 +33,32 @@ stand-in only.
 - `open.mjs` is the only way to open: it runs `verify.mjs` itself and writes the open marker only
   when verification passes. Until then `/v1/` answers 503 with `Retry-After` and the sweep does
   nothing.
-- `close.mjs` is the first step of going back: it marks the opened database closed without erasing
-  `opened_at`. `/v1/` answers 503 with `Retry-After` again and the sweep and nightly export jobs do
-  nothing (an existing presigned PUT can still land). Closing is idempotent and refuses a database
-  that was never opened.
+- `close.mjs` is the first step of going back: in ONE atomic D1 batch it sets `closed_at`
+  (keeping `opened_at`) and creates `BEFORE INSERT/UPDATE/DELETE` guard triggers raising
+  `app is closed` on every table except `move_guard` (the list comes from `sqlite_master` at close
+  time, skipping `sqlite_*`, `_cf_*` and `d1_*`). A request that passed the Worker's earlier check
+  cannot write after closing; a blocked write answers 503 with `Retry-After` in the same JSON form
+  as closed `/v1/`. `/v1/` answers 503 again and the sweep and nightly export jobs do nothing.
+  Closing is idempotent (`CREATE TRIGGER IF NOT EXISTS && COALESCE`), also after a lost answer,
+  and refuses a database that was never opened.
+- `reopen.mjs` undoes that close explicitly in one atomic batch: clears `closed_at`, drops exactly
+  the `_vupload_closed_*` guard triggers (existing triggers are untouched) and clears short-lived
+  `file_locks` left by blocked requests. It is idempotent; initial open is still `open.mjs` with
+  full verification. The guard triggers never appear in exports, `restore.mjs` or the copy back;
+  `back.mjs` reads only rows and ignores them while they exist. Checked against D1 limits: a batch
+  counts as one query; the close batch's ~20 short statements are far below the 100 KB
+  per-statement and 30 s batch limits, and local D1 runs the whole batch atomically (a failure
+  rolls back the marker and triggers).
 - `back.mjs` is the way back after opening. It refuses to plan or apply until `close.mjs` has run
   (dry run first, then `--apply`). It brings files added or deleted since opening to old Postgres
   and Spaces (copying new R2 objects first, updating/removing old Postgres rows, never deleting or
   overwriting an old Spaces object; deleted files' old objects stay in Spaces) and verifies rows
-  and objects afterwards. A pending upload that arrived between close and back (its row and any
-  presigned object) is included; if D1 rows or R2 objects change after planning, apply stops
-  before old Postgres is changed and asks for a rerun.
+  and objects afterwards. It follows the database rows, never a listing of R2: an unreferenced R2
+  object written after close is ignored and never copied. A pending upload that arrived between
+  close and back (its row and any presigned object) is included; if D1 rows or a referenced object
+  change after planning, apply stops before old Postgres is changed and asks for a rerun. Deleting
+  a file removes its DB row before its R2 object, and the sweep removes pending rows before their
+  objects, so a refusal after close cannot delete an object still referenced by a row.
 - `restore.mjs` loads a nightly export directory (`exports/latest.json`, manifest and pieces) into
   an **empty** vUpload D1 database (`--sqlite` or `--d1-id`). It verifies every manifest/piece
   checksum and row, restores apps/files and `apps_id_seq` from the `sequences` row, and compares

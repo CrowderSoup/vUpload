@@ -125,9 +125,18 @@ def main():
            and new_r2.head(late_key).status == 200 and w.request("GET", "/__internal/test/counters").json.get("r2DeleteKeys", 0) == 0,
            (ra.status, pr.status, rcpl.status, rs.status, late_row, new_r2.head(late_key).status, w.request("GET", "/__internal/test/counters").json))
 
+        orphan_key = "vtodo/orphan-after-close"
+        ok("an unreferenced R2 object written after close is in the bucket",
+           new_r2.put(orphan_key, b"orphan bytes after close", "image/png").status in (200, 201, 204) and new_r2.head(orphan_key).status == 200,
+           new_r2.head(orphan_key).status)
+        def guard_trigger_count():
+            c = sqlite3.connect(d1, timeout=20)
+            try: return c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE '_vupload_closed_%'").fetchone()[0]
+            finally: c.close()
+        ok("close created guard triggers on the tables", guard_trigger_count() >= 9, guard_trigger_count())
         before_pg = pg_ids(); before_old = old_keys(); before_r2 = r2_keys()
         ok("rehearsal state: 5 ready added, 1 pending upload arrived after close, 2 deleted, R2/Spaces differ",
-           len(new_ids) == 5 and {f"vtodo/{i}" for i in new_ids}.issubset(before_r2) and late_key in before_r2 and late_key not in before_old
+           len(new_ids) == 5 and {f"vtodo/{i}" for i in new_ids}.issubset(before_r2) and late_key in before_r2 and orphan_key in before_r2 and late_key not in before_old and orphan_key not in before_old
            and set(deleted).issubset(before_pg) and late_id not in before_pg
            and not ({f"vtodo/{i}" for i in deleted} & before_r2)
            and before_old == {f"vtodo/{i}" for i in old_ids}, (len(new_ids), len(before_pg), len(before_r2), len(before_old), late_key in before_r2))
@@ -153,8 +162,10 @@ def main():
         ok("back apply succeeds and verifies", r.returncode == 0 and "Back applied" in r.stdout and "verified" in r.stdout, (r.returncode, r.stdout, r.stderr))
         after_pg = pg_ids(); after_old = old_keys(); after_r2 = r2_keys(); d1_files = d1_rows()
         ok("old Postgres files now match new D1 exactly (4 - 2 + 5 + 1 pending = 8)",
-           after_pg == {f["id"] for f in d1_files} and len(after_pg) == 8 and after_r2 == {f"vtodo/{f['id']}" for f in d1_files},
+           after_pg == {f["id"] for f in d1_files} and len(after_pg) == 8 and after_r2 == {f"vtodo/{f['id']}" for f in d1_files} | {orphan_key},
            (len(after_pg), len(d1_files), len(after_r2)))
+        ok("back followed the database, not an R2 listing: unreferenced R2 object was not copied to old Spaces",
+           old_spaces.head(orphan_key).status == 404 and guard_trigger_count() >= 9, (old_spaces.head(orphan_key).status, guard_trigger_count()))
         ok("upload that arrived between close and back is in old Postgres (pending) and old Spaces",
            next(f for f in d1_files if f["id"] == late_id)["status"] == "pending"
            and old_spaces.head(late_key).status == 200 and old_spaces.get(late_key).raw == late_data
@@ -176,8 +187,16 @@ def main():
            all(old_spaces.get(f"vtodo/{i}").raw == data and old_spaces.get(f"vtodo/{i}").header("content-type") == "image/png"
                for i, data in new_ids.items())
            and old_spaces.get(late_key).raw == late_data and old_spaces.get(late_key).header("content-type") == "image/png")
-        ok("every R2 object exists identically in old Spaces",
-           all(old_spaces.get(k).raw == new_r2.get(k).raw for k in after_r2))
+        referenced_keys = {f"vtodo/{f['id']}" for f in d1_files}
+        ok("every database-referenced R2 object exists identically in old Spaces",
+           all(old_spaces.get(k).raw == new_r2.get(k).raw for k in referenced_keys))
+        r = node(["move/reopen.mjs", "--sqlite", d1], r2_env)
+        ok("reopen after the full way back succeeds and drops guard triggers",
+           r.returncode == 0 and "Reopened vUpload" in r.stdout and guard_trigger_count() == 0, (r.returncode, r.stdout, r.stderr, guard_trigger_count()))
+        sample = next(iter(new_ids))
+        r = w.request("GET", f"/v1/files/{sample}", headers=auth)
+        ok("reopened new app still serves its state after the full way back",
+           r.status == 200 and r.json.get("status") == "ready", (r.status, r.body[:200]))
     finally:
         for obj in (go, w, s3):
             try:
