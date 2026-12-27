@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import { parseCfD1Output } from "./lib.mjs";
 // Quick production-only probe for a TEST deployment (never the real bucket/service).
 // Run only after Aaron agrees to a test deployment:
 //   VUP_PROBE_ALLOW_TEST=1 VUP_PROBE_BASE=https://<test-worker> VUP_PROBE_KEY=<test-app-key> \
-//   VUP_PROBE_PLAYWRIGHT=/path/to/playwright/index.mjs VUP_PROBE_CHROME=/path/to/chrome \
+//   VUP_PROBE_D1_ID=<test-d1-id> VUP_PROBE_PLAYWRIGHT=/path/to/playwright/index.mjs VUP_PROBE_CHROME=/path/to/chrome \
 //   node worker/move/cloudflare_probe.mjs
 // Shows what local Miniflare cannot: R2 enforcing signed Content-Length and Content-Type on PUT,
 // response-content-* headers on GET, and real browser CORS from each allowed web origin.
@@ -113,6 +115,41 @@ try {
 			await context.close();
 		} finally {
 			await browser.close();
+		}
+	}
+	// 5) D1 sqlite_sequence write permission (docs do not say): probe directly and verify the
+	// explicit AUTOINCREMENT id fallback that load.mjs uses when the direct write is refused.
+	const d1id = process.env.VUP_PROBE_D1_ID || "";
+	if (!d1id) {
+		ok("sqlite_sequence probe has VUP_PROBE_D1_ID for the test D1 deployment", false, "set VUP_PROBE_D1_ID");
+	} else {
+		const q = (sql) => {
+			const r = spawnSync("npx", ["--no-install", "cf", "d1", "query", d1id, "--sql", sql], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+			if (r.error) throw new Error("cf d1 query failed: " + r.error.message);
+			if (r.status !== 0) throw new Error("cf d1 query failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status}`));
+			return parseCfD1Output(r.stdout);
+		};
+		const tbl = `vupload_probe_seq_${Date.now()}`;
+		try {
+			q(`CREATE TABLE ${tbl} (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`);
+			q(`INSERT INTO ${tbl} (v) VALUES ('one')`);
+			let direct = true;
+			try { q(`UPDATE sqlite_sequence SET seq = 41 WHERE name = '${tbl}'`); } catch (e) { direct = false; console.log("INFO sqlite_sequence write refused: " + String(e.message).slice(0, 120)); }
+			if (direct) {
+				const r = q(`SELECT seq FROM sqlite_sequence WHERE name = '${tbl}'`);
+				ok("D1 allows direct sqlite_sequence writes", Number(r[0]?.seq) === 41, r);
+			} else {
+				console.log("INFO loader uses explicit-id AUTOINCREMENT fallback; checking it now");
+			}
+			q(`INSERT INTO ${tbl} (id, v) VALUES (51, 'seed')`);
+			q(`DELETE FROM ${tbl} WHERE id = 51`);
+			const s51 = q(`SELECT seq FROM sqlite_sequence WHERE name = '${tbl}'`);
+			ok("explicit AUTOINCREMENT id advances the sequence without direct sqlite_sequence writes", Number(s51[0]?.seq) >= 51, s51);
+			q(`INSERT INTO ${tbl} (v) VALUES ('next')`);
+			const mx = q(`SELECT MAX(id) AS id FROM ${tbl}`);
+			ok("next AUTOINCREMENT id continues above the explicit id", Number(mx[0]?.id) >= 52, mx);
+		} finally {
+			try { q(`DROP TABLE ${tbl}`); } catch {}
 		}
 	}
 } catch (e) {

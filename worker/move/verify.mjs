@@ -44,9 +44,9 @@ try {
 	const pgSeq = pg.sequence;
 	const expectedNext = pgSeq.last_value + (pgSeq.is_called ? 1 : 0);
 	const seqRows = d1.query("SELECT seq FROM sqlite_sequence WHERE name = 'apps'");
-	if (!seqRows.length) problems.push("D1 apps sequence is missing");
+	const seq = seqRows.length ? Number(seqRows[0].seq) : 0;
+	if (!seqRows.length && expectedNext - 1 !== 0) problems.push("D1 apps sequence is missing");
 	else {
-		const seq = Number(seqRows[0].seq);
 		if (seq < expectedNext - 1) problems.push(`D1 apps sequence is lower than expected: seq=${seq} < ${expectedNext - 1}`);
 		else if (seq !== expectedNext - 1) problems.push(`D1 apps sequence is ${seq}, expected ${expectedNext - 1}`);
 		const maxId = d1Apps.reduce((m, a) => Math.max(m, a.id), 0);

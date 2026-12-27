@@ -9,9 +9,12 @@ stand-in only.
 - `export.mjs` reads old Postgres (apps with key hashes, limits, allowlists, dates; files with exact
   ids, status, sizes and UTC timestamps to the microsecond; and `apps_id_seq` `last_value`/
   `is_called`). It never writes raw keys because only hashes exist there.
-- `load.mjs` replaces `apps`/`files` in D1 in repeatable batches, sets `sqlite_sequence` from
-  `apps_id_seq` **last_value/is_called** (never `MAX(id)`), and verifies every row and the sequence
-  before committing locally. A missing/lower sequence or an extra/missing/different row is refused.
+- `load.mjs` replaces `apps`/`files` in D1 in repeatable batches (each SQL statement at most
+  50,000 bytes, below D1's 100 KB statement and Linux's 128 KB argument limits), sets
+  `sqlite_sequence` from `apps_id_seq` **last_value/is_called** (never `MAX(id)`; if D1 refuses
+  `sqlite_sequence` writes it falls back to explicit AUTOINCREMENT ids without touching that table),
+  and verifies every row and the sequence before committing locally. A missing/lower sequence or an
+  extra/missing/different row is refused.
 - `copy.mjs` copies Spaces objects to R2 with the same `<app>/<id>` key, content type and bytes.
   It is restartable and skips objects already present with matching size/etag/type. Run the first
   pass while the old server runs; run `--prune` on the short second pass after it stops.
@@ -151,6 +154,7 @@ D1, never production), run `worker/move/cloudflare_probe.mjs` with:
 VUP_PROBE_ALLOW_TEST=1 \
 VUP_PROBE_BASE=https://<test-vupload-worker> \
 VUP_PROBE_KEY=<test-app-key> \
+VUP_PROBE_D1_ID=<test-d1-id> \
 VUP_PROBE_CORS_ORIGINS=https://todo.crowder.cloud,https://vtodo.crowdersoup.com \
 VUP_PROBE_PLAYWRIGHT=/path/to/playwright/index.mjs \
 VUP_PROBE_CHROME=/path/to/chrome \
@@ -161,5 +165,6 @@ It checks what only Cloudflare can show: R2 answers 403 for a presigned PUT with
 Content-Length or Content-Type; a presigned GET honors `response-content-type`,
 `response-content-disposition` and `response-cache-control`; and a real headless browser on each
 allowed web origin can PUT directly (preflight passes), while an origin not on the CORS rule is
-blocked. For the test deployment use a test bucket and test app key; never point the probe at
+blocked; and whether D1 allows direct `sqlite_sequence` writes (if refused, it checks the explicit
+AUTOINCREMENT-id fallback load.mjs uses). For the test deployment use a test bucket and test app key; never point the probe at
 production.

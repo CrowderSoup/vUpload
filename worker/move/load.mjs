@@ -2,7 +2,7 @@
 // Load a Postgres export into D1 in repeatable batches, then verify every row and the apps sequence.
 // Usage: node worker/move/load.mjs <export.json> --sqlite <file> | --d1-id <id>
 import { readFileSync } from "node:fs";
-import { batchInsertSql, batches, die, openD1, readArgs, refuseIfOpened, sqlQuote } from "./lib.mjs";
+import { die, insertBatchSqls, openD1, readArgs, refuseIfOpened, setAppsSequence } from "./lib.mjs";
 
 const { positional, flags } = readArgs();
 if (positional.length !== 1) die("usage: load.mjs <export.json> [--sqlite FILE | --d1-id ID]");
@@ -82,7 +82,7 @@ function verify(expected) {
 		}
 	}
 	for (const id of fg.keys()) if (!fe.has(id)) problems.push(`D1 has extra file ${id}`);
-	if (got.seq === null) problems.push("apps sequence is missing from D1");
+	if (got.seq === null) { if (expectedSeq !== 0) problems.push("apps sequence is missing from D1"); }
 	else if (got.seq < expectedSeq) problems.push(`apps sequence is lower than expected: ${got.seq} < ${expectedSeq}`);
 	else if (got.seq !== expectedSeq) problems.push(`apps sequence is ${got.seq}, expected ${expectedSeq}`);
 	if (problems.length) throw new Error(problems.slice(0, 20).join("; ") + (problems.length > 20 ? `; and ${problems.length - 20} more` : ""));
@@ -94,10 +94,9 @@ try {
 	d1.transaction(() => {
 		d1.exec("DELETE FROM files");
 		d1.exec("DELETE FROM apps");
-		for (const b of batches(appRows, 200)) d1.exec(batchInsertSql("apps", ["id", "name", "key_hash", "max_file_bytes", "max_owner_bytes", "allowed_types", "created_at", "key_rotated_at"], b));
-		for (const b of batches(fileRows, 200)) d1.exec(batchInsertSql("files", ["id", "app_id", "owner", "filename", "content_type", "size", "status", "created_at", "completed_at"], b));
-		d1.exec("DELETE FROM sqlite_sequence WHERE name = 'apps'");
-		d1.exec(`INSERT INTO sqlite_sequence (name, seq) VALUES ('apps', ${sqlQuote(expectedSeq)})`);
+		for (const sql of insertBatchSqls("apps", ["id", "name", "key_hash", "max_file_bytes", "max_owner_bytes", "allowed_types", "created_at", "key_rotated_at"], appRows)) d1.exec(sql);
+		for (const sql of insertBatchSqls("files", ["id", "app_id", "owner", "filename", "content_type", "size", "status", "created_at", "completed_at"], fileRows)) d1.exec(sql);
+		setAppsSequence(d1, expectedSeq);
 		verify(data);
 	});
 	const got = verify(data);

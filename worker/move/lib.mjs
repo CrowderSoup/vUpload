@@ -86,6 +86,38 @@ export function batches(items, size) {
 	return out;
 }
 
+export const MAX_SQL_BYTES = 50_000;
+
+// Cut rows into INSERT statements of at most maxBytes UTF-8 bytes (and maxRows rows).
+export function insertBatchSqls(table, columns, rows, maxBytes = MAX_SQL_BYTES, maxRows = 200) {
+	const make = (part) => batchInsertSql(table, columns, part);
+	const fixed = Buffer.byteLength(make([]), "utf8");
+	const out = [];
+	let cur = [];
+	let jsonBytes = 2; // "[]"
+	let quotes = 0;
+	const append = () => { if (cur.length) { out.push(make(cur)); cur = []; jsonBytes = 2; quotes = 0; } };
+	for (const row of rows) {
+		const rj = JSON.stringify(row);
+		const rb = Buffer.byteLength(rj, "utf8");
+		const rq = (rj.match(/'/g) || []).length;
+		const comma = cur.length ? 1 : 0;
+		const newJson = jsonBytes + comma + rb;
+		const newQuotes = quotes + rq;
+		const newBytes = fixed - 2 + newJson + newQuotes;
+		if (cur.length >= maxRows || newBytes > maxBytes) {
+			append();
+			const alone = fixed - 2 + 2 + rb + rq;
+			if (alone > maxBytes || maxRows < 1) die(`one row is too large for a D1 statement (${alone} bytes > ${maxBytes} bytes)`);
+			cur = [row]; jsonBytes = 2 + rb; quotes = rq;
+		} else {
+			cur.push(row); jsonBytes = newJson; quotes = newQuotes;
+		}
+	}
+	append();
+	return out;
+}
+
 // cf 1.4 prints a structured API result as a top-level JSON array of query result items
 // ({success:true, results:[...], meta:{...}}). Anything else is refused, never treated as no rows.
 export function parseCfD1Output(raw) {
@@ -129,6 +161,7 @@ export function openD1(flags) {
 				kind: "local",
 				query(sql) { return db.prepare(sql).all(); },
 				exec(sql) { db.exec(sql); },
+				tryExec(sql) { try { db.exec(sql); return null; } catch (e) { return String(e?.message ?? e); } },
 				transaction(fn) {
 					db.exec("BEGIN IMMEDIATE");
 					try {
@@ -158,11 +191,53 @@ export function openD1(flags) {
 			kind: "remote",
 			query: run,
 			exec(sql) { run(sql); },
+			tryExec(sql) { try { run(sql); return null; } catch (e) { return String(e?.message ?? e); } },
 			transaction(fn) { return fn(); },
 			close() {},
 		});
 	}
 	die("set VUPLOAD_D1_SQLITE (local D1 sqlite file) or VUPLOAD_D1_ID (remote D1 id)");
+}
+
+// Set apps_id_seq using sqlite_sequence when D1 allows it; otherwise let AUTOINCREMENT explicit ids drive it.
+// Returns "sqlite_sequence" or "fallback".
+export function setAppsSequence(d1, expectedSeq) {
+	let directErr = d1.tryExec(`UPDATE sqlite_sequence SET seq = ${Number(expectedSeq)} WHERE name = 'apps'`);
+	let seqRows = null;
+	if (directErr === null) {
+		seqRows = d1.query("SELECT seq FROM sqlite_sequence WHERE name = 'apps'");
+		if (seqRows.length === 1 && Number(seqRows[0].seq) === expectedSeq) return "sqlite_sequence";
+		if (seqRows.length === 0) {
+			directErr = d1.tryExec(`INSERT INTO sqlite_sequence (name, seq) VALUES ('apps', ${Number(expectedSeq)})`);
+			if (directErr === null) {
+				seqRows = d1.query("SELECT seq FROM sqlite_sequence WHERE name = 'apps'");
+				if (seqRows.length === 1 && Number(seqRows[0].seq) === expectedSeq) return "sqlite_sequence";
+			}
+		}
+	}
+	try {
+		seqRows = d1.query("SELECT seq FROM sqlite_sequence WHERE name = 'apps'");
+	} catch (e) {
+		throw new Error("D1 refused sqlite_sequence writes and reading it failed: " + (e?.message ?? e));
+	}
+	if (seqRows.length > 1) throw new Error("sqlite_sequence has more than one row for apps");
+	let current = seqRows.length ? Number(seqRows[0].seq) : null;
+	if (current !== null && (!Number.isFinite(current) || current > expectedSeq)) {
+		throw new Error(`D1 refused sqlite_sequence writes and current apps sequence ${current} is above expected ${expectedSeq}; refusing`);
+	}
+	if (current === expectedSeq) return "fallback";
+	if (expectedSeq === 0) return "fallback";
+	// A placeholder row with the explicit id makes SQLite's AUTOINCREMENT update sqlite_sequence for us.
+	const placeholderName = "__move_sequence_placeholder__";
+	const placeholderHash = "f".repeat(64);
+	d1.exec(`DELETE FROM apps WHERE name = '${placeholderName}'`);
+	d1.exec(`INSERT INTO apps (id, name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at) VALUES (${Number(expectedSeq)}, '${placeholderName}', '${placeholderHash}', 1, 1, '[]', '1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z')`);
+	d1.exec(`DELETE FROM apps WHERE id = ${Number(expectedSeq)} AND name = '${placeholderName}'`);
+	const after = d1.query("SELECT seq FROM sqlite_sequence WHERE name = 'apps'");
+	if (after.length !== 1 || Number(after[0].seq) !== expectedSeq) {
+		throw new Error(`AUTOINCREMENT fallback could not set apps sequence to ${expectedSeq} (got ${JSON.stringify(after)})`);
+	}
+	return "fallback";
 }
 
 export function refuseIfOpened(d1) {
