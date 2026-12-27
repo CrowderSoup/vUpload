@@ -111,8 +111,8 @@ def main():
         finally:
             c.close()
 
-        # M9: so many new rows that their SQL is far over the 128 KB Linux takes in one argument.
-        BULK = 400
+        # M9: so many new rows that their SQL is over what Linux takes in one argument: 128 KB, or 512 KB with 16 KB pages.
+        BULK = 2400
         c = sqlite3.connect(d1, timeout=20)
         try:
             app_id = c.execute("SELECT id FROM apps").fetchone()[0]

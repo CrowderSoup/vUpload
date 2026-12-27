@@ -50,7 +50,7 @@ export function psql(sql) {
 	const url = process.env.DATABASE_URL;
 	if (!url) die("DATABASE_URL is not set");
 	const r = spawnSync("psql", [url, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-f", "-"], {
-		// By stdin: Linux takes at most 128 KB in one argument.
+		// By stdin: Linux takes at most 32 pages (128 KB with 4 KB ones) in one argument.
 		input: sql + "\n",
 		encoding: "utf8",
 		maxBuffer: 512 * 1024 * 1024,
