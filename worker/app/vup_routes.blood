@@ -512,7 +512,7 @@ fn delete_owner(req: artery.Request, app: App, raw_owner: str, now: i64) -> arte
 
 fn sweep(now: i64) -> i64 needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     // Never before the load is finalized/opened: no marker row means do nothing.
-    let first = Db.query("/* sweep-due */ SELECT (SELECT COUNT(*) FROM move_guard WHERE id = 1) AS opened, (SELECT COUNT(*) FROM files WHERE status = 'pending' AND created_at < ?) AS due", [vsuite.text(iso_us_fixed(now - PENDING_TTL_US))])?
+    let first = Db.query("/* sweep-due */ SELECT (SELECT COUNT(*) FROM move_guard WHERE id = 1 AND closed_at IS NULL) AS opened, (SELECT COUNT(*) FROM files WHERE status = 'pending' AND created_at < ?) AS due", [vsuite.text(iso_us_fixed(now - PENDING_TTL_US))])?
     if first.len() != 1 {
         fail artery.BindingError { binding: "sweep", reason: "sweep due answer is missing or odd" }
     }

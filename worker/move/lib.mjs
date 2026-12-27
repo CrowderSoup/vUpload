@@ -250,6 +250,18 @@ export function refuseIfOpened(d1) {
 	if (rows.length > 0) die(`the new vUpload has been opened for use at ${rows[0].opened_at}; refusing to move or load again`);
 }
 
+export function requireClosed(d1) {
+	let rows;
+	try {
+		rows = d1.query("SELECT opened_at, closed_at FROM move_guard WHERE id = 1 LIMIT 1");
+	} catch (e) {
+		die("cannot read move_guard (apply the Worker's migrations before moving): " + (e?.message ?? e));
+	}
+	if (rows.length !== 1 || !rows[0].opened_at) die("the new app has not been opened yet; nothing to go back to");
+	if (!rows[0].closed_at) die("the new vUpload is still open; run node worker/move/close.mjs before back (503 and jobs off first)");
+	return rows[0];
+}
+
 export function sha256Hex(data) {
 	return createHash("sha256").update(data).digest("hex");
 }

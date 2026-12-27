@@ -25,7 +25,7 @@ pub struct ExportPiece {
 fn export_now_s(now_us: i64) -> str { iso_z(floor_div(now_us, 1000000)) }
 
 fn export_locked(now_us: i64) -> str needs { Db } fails { artery.BindingError } {
-    let opened = Db.query("SELECT COUNT(*) AS n FROM move_guard WHERE id = 1", [])?
+    let opened = Db.query("SELECT COUNT(*) AS n FROM move_guard WHERE id = 1 AND closed_at IS NULL", [])?
     if opened.len() != 1 { fail artery.BindingError { binding: "export", reason: "move_guard read was odd" } }
     if opened[0].int("n") != 1 { return "not-open" }
     let _ = now_us

@@ -5,7 +5,6 @@ import app from "./build/worker.js";
 import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
 
 let envSingleton = null;
-let openedState = false;
 const counters = { r2Read: 0, r2Head: 0, r2DeleteCalls: 0, r2DeleteKeys: 0, d1Statements: 0 };
 const gates = new Map();
 const faults = new Map();
@@ -371,12 +370,12 @@ function cleanHeaders(headers) {
 	return h;
 }
 
-async function isOpened(env) {
-	if (openedState) return true;
-	if (!env.DB) return false;
-	const row = await env.DB.prepare("SELECT 1 AS x FROM move_guard WHERE id = 1 LIMIT 1").first();
-	if (row) { openedState = true; return true; }
-	return false;
+async function openState(env) {
+	if (!env.DB) return "unopened";
+	const row = await env.DB.prepare("SELECT opened_at, closed_at FROM move_guard WHERE id = 1 LIMIT 1").first();
+	if (!row || !row.opened_at) return "unopened";
+	if (row.closed_at) return "closed";
+	return "open";
 }
 
 async function handle(request, env, ctx) {
@@ -387,11 +386,14 @@ async function handle(request, env, ctx) {
 	headers.set("x-vupload-now-us", String(Date.now() * 1000));
 	const url = new URL(request.url);
 	if (hooks && url.pathname.startsWith("/__internal/test/")) return testControl(request, url);
-	if (url.pathname.startsWith("/v1/") && !(await isOpened(env))) {
-		return new Response(JSON.stringify({ error: { code: "unavailable", message: "vUpload is not open yet" } }) + "\n", {
-			status: 503,
-			headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
-		});
+	if (url.pathname.startsWith("/v1/")) {
+		const st = await openState(env);
+		if (st !== "open") {
+			return new Response(JSON.stringify({ error: { code: "unavailable", message: st === "closed" ? "vUpload is closed" : "vUpload is not open yet" } }) + "\n", {
+				status: 503,
+				headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
+			});
+		}
 	}
 	const knownMethod = request.method === "GET" || request.method === "HEAD" || request.method === "POST" || request.method === "PUT" || request.method === "PATCH" || request.method === "DELETE";
 	if (!knownMethod) {

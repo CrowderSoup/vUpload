@@ -3,15 +3,14 @@
 // and Spaces. Dry run by default; --apply copies new objects first, then changes old Postgres rows.
 // Never deletes or overwrites an old Spaces object. Verifies rows and objects afterwards.
 // Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/back.mjs --sqlite FILE | --d1-id ID [--dry-run]
-import { die, openD1, psql, readArgs, readExport, sha256Hex, sourceStore, targetStore, sqlQuote } from "./lib.mjs";
+import { die, openD1, psql, readArgs, readExport, requireClosed, sha256Hex, sourceStore, targetStore, sqlQuote } from "./lib.mjs";
 
 const { positional, flags } = readArgs();
 if (positional.length) die("usage: back.mjs --sqlite FILE | --d1-id ID [--dry-run | --apply]");
 if (flags.apply && flags["dry-run"]) die("use --apply or --dry-run, not both");
 const apply = flags.apply === true;
 const d1 = await openD1(flags);
-const openRows = d1.query("SELECT opened_at FROM move_guard WHERE id = 1 LIMIT 1");
-if (openRows.length !== 1) die("the new app has not been opened yet; refusing to go back");
+requireClosed(d1);
 const oldStore = sourceStore();
 const newStore = targetStore();
 
@@ -39,6 +38,13 @@ const sameFile = (a, b) => FILE_FIELDS.every((k) => a[k] === b[k]);
 const APP_FIELDS = ["id", "name", "key_hash", "max_file_bytes", "max_owner_bytes", "allowed_types", "created_at", "key_rotated_at"];
 const sameApp = (a, b) => sameAppJson(a, b);
 function sameAppJson(a, b) { return APP_FIELDS.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k])); }
+
+function stateSignature(apps, files, entries) {
+	const a = [...apps.values()].sort((x, y) => x.id - y.id);
+	const f = [...files.values()].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+	const e = [...entries].map((x) => ({ key: x.key, size: Number(x.size), etag: String(x.etag ?? "") })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : x.size - y.size || (x.etag < y.etag ? -1 : x.etag > y.etag ? 1 : 0)));
+	return JSON.stringify({ apps: a, files: f, objects: e });
+}
 
 async function plan() {
 	const pg = readExport(); validatePg(pg);
@@ -70,6 +76,7 @@ async function plan() {
 	const oldKeys = new Set(oldEntries.map((e) => e.key));
 	const newEntries = await newStore.list();
 	const newKeys = new Set(newEntries.map((e) => e.key));
+	const planSignature = stateSignature(cur.apps, cur.files, newEntries);
 	const objectsToCopy = [];
 	for (const f of cur.files.values()) {
 		const name = appName.get(f.app_id);
@@ -88,7 +95,7 @@ async function plan() {
 			objectsToCopy.push({ key, id: f.id, size: n.bytes.length });
 		}
 	}
-	return { pg, pgApps, pgFiles, cur, appsAdded, added, changed, deleted, oldKeys, objectsToCopy };
+	return { pg, pgApps, pgFiles, cur, appsAdded, added, changed, deleted, oldKeys, objectsToCopy, planSignature };
 }
 
 const p = await plan();
@@ -117,6 +124,17 @@ for (const o of p.objectsToCopy) {
 		continue;
 	}
 	await oldStore.put(o.key, n.bytes, n.contentType);
+}
+
+// An upload or row change that arrived after planning (an old presigned PUT can still land even
+// while the API is closed) must not be missed: recheck before changing old Postgres.
+{
+	const curNow = d1State();
+	const newNow = await newStore.list();
+	if (stateSignature(curNow.apps, curNow.files, newNow) !== p.planSignature) {
+		d1.close();
+		die("new vUpload state changed after planning (a late upload arrived); no old Postgres rows were changed; run back again");
+	}
 }
 
 // Apply old Postgres changes in one transaction (old objects are untouched).

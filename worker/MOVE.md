@@ -33,10 +33,17 @@ stand-in only.
 - `open.mjs` is the only way to open: it runs `verify.mjs` itself and writes the open marker only
   when verification passes. Until then `/v1/` answers 503 with `Retry-After` and the sweep does
   nothing.
-- `back.mjs` is the way back after opening: dry run first, then `--apply` brings files added or
-  deleted since opening to old Postgres and Spaces (copying new R2 objects first, updating/removing
-  old Postgres rows, never deleting or overwriting an old Spaces object; deleted files' old objects
-  stay in Spaces) and verifies rows and objects afterwards.
+- `close.mjs` is the first step of going back: it marks the opened database closed without erasing
+  `opened_at`. `/v1/` answers 503 with `Retry-After` again and the sweep and nightly export jobs do
+  nothing (an existing presigned PUT can still land). Closing is idempotent and refuses a database
+  that was never opened.
+- `back.mjs` is the way back after opening. It refuses to plan or apply until `close.mjs` has run
+  (dry run first, then `--apply`). It brings files added or deleted since opening to old Postgres
+  and Spaces (copying new R2 objects first, updating/removing old Postgres rows, never deleting or
+  overwriting an old Spaces object; deleted files' old objects stay in Spaces) and verifies rows
+  and objects afterwards. A pending upload that arrived between close and back (its row and any
+  presigned object) is included; if D1 rows or R2 objects change after planning, apply stops
+  before old Postgres is changed and asks for a rerun.
 - `restore.mjs` loads a nightly export directory (`exports/latest.json`, manifest and pieces) into
   an **empty** vUpload D1 database (`--sqlite` or `--d1-id`). It verifies every manifest/piece
   checksum and row, restores apps/files and `apps_id_seq` from the `sequences` row, and compares
@@ -121,7 +128,7 @@ Set with `wrangler secret put` / `bindings.secret()` (never text or committed fi
 
 Non-secret settings: `R2_ENDPOINT` (`https://<account_id>.r2.cloudflarestorage.com`),
 `R2_BUCKET=crowdersoup-vupload`, `R2_REGION=auto`; bindings `DB` (D1 `vupload`) and `FILES` (R2
-bucket). All D1 migrations in `worker/migrations/` (including `0004_move_guard.sql`) must be applied
+bucket). All D1 migrations in `worker/migrations/` (including the `move_guard`, export and close migrations) must be applied
 with `wrangler d1 migrations apply vupload --remote` before the first load (or on deployment tooling).
 Never set `VUP_TEST_HOOKS` in a deployed Worker; `dev/serve.mjs` sets it only for local tests. Do not
 set `VUP_TEST_HOOKS` in `cloudflare.config.ts`.
@@ -182,13 +189,17 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
   point app bindings back to it. Old Postgres and Spaces were never modified, so nothing is lost.
   The R2/D1 objects can be discarded or left as a stale copy.
 - **After step 5** (new Worker has accepted writes, within the two-week window): keep the old
-  server as it was, freeze new writes, run `back.mjs --dry-run` first and check its plan, then
-  `back.mjs --apply`. It copies objects for new files from R2 to Spaces first (refusing to overwrite
-  any existing old object with different bytes), brings added/changed file rows and added apps to
-  old Postgres, deletes old Postgres rows for files deleted since opening (their old Spaces objects
-  are never deleted), and verifies every row and R2 object afterwards. Then point app bindings back
-  to the old server. Deleted old objects remain in Spaces for later retention/cleanup; do not
-  silently point apps back before back verification passes.
+  server as it was, then close the new app first:
+  `node worker/move/close.mjs --d1-id "$VUPLOAD_D1_ID"`. `/v1/` answers 503 with `Retry-After`
+  again and the sweep/nightly export jobs do nothing. Run `back.mjs --dry-run` first and check its
+  plan (it refuses while the app is still open), then `back.mjs --apply`. It copies objects for new
+  files from R2 to Spaces first (refusing to overwrite any existing old object with different
+  bytes), brings added/changed file rows and added apps to old Postgres, deletes old Postgres rows
+  for files deleted since opening (their old Spaces objects are never deleted), and verifies every
+  row and R2 object afterwards. An upload whose presigned PUT landed between close and back is in
+  D1/R2 as pending and is copied too; a change after planning stops apply before old Postgres rows
+  change. Then point app bindings back to the old server. Deleted old objects remain in Spaces for
+  later retention/cleanup; do not silently point apps back before back verification passes.
 
 ## What only a test on Cloudflare can show
 

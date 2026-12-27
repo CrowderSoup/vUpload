@@ -92,18 +92,52 @@ def main():
             try: return [dict(r) for r in c.execute("SELECT id, app_id, owner, filename, content_type, size, status, created_at, completed_at FROM files ORDER BY created_at, id")]
             finally: c.close()
 
+        # Back must refuse while the new app is still open.
+        r = node(["move/back.mjs", "--sqlite", d1, "--dry-run"], r2_env, check=False)
+        ok("back dry run refuses while the new app is still open",
+           r.returncode != 0 and "still open" in r.stderr and "close" in r.stderr, (r.returncode, r.stderr[:400]))
+
+        # Declare an upload before close; its presigned PUT lands between close and back.
+        late_data = png(99)
+        r = w.request("POST", "/v1/uploads", body={"owner": "workspace:1", "filename": "late-between.png", "content_type": "image/png", "size": len(late_data)}, headers=auth)
+        assert r.status == 201, (r.status, r.body)
+        late_body = r.json; late_id = late_body["file"]["id"]; late_key = f"vtodo/{late_id}"
+        c = sqlite3.connect(d1, timeout=20)
+        try:
+            c.execute("UPDATE files SET created_at = '2026-01-01T00:00:00.000000Z' WHERE id = ?", (late_id,)); c.commit()
+        finally:
+            c.close()
+
+        r = node(["move/close.mjs", "--sqlite", d1], r2_env)
+        ok("close command marks the new app closed", r.returncode == 0 and "Closed vUpload" in r.stdout, (r.returncode, r.stdout, r.stderr))
+        w.request("POST", "/__internal/test/reset")
+        # A new API request is refused while closed, but the already-signed PUT still arrives.
+        ra = w.request("POST", "/v1/uploads", body={"owner": "workspace:1", "filename": "refused.png", "content_type": "image/png", "size": 1}, headers=auth)
+        pr = put_presigned(late_body["upload_url"], late_data, "image/png")
+        rcpl = w.request("POST", f"/v1/files/{late_id}/complete", headers=auth)
+        rs = w.request("GET", "/cdn-cgi/local/scheduled?format=json")
+        c = sqlite3.connect(d1, timeout=20); c.row_factory = sqlite3.Row
+        try: late_row = dict(c.execute("SELECT status FROM files WHERE id = ?", (late_id,)).fetchone())
+        finally: c.close()
+        ok("upload arriving between close and back: new API upload 503, pre-signed PUT lands, complete 503, sweep off",
+           ra.status == 503 and (ra.header("retry-after") or "").isdigit() and pr.status == 200
+           and rcpl.status == 503 and rs.status == 200 and late_row["status"] == "pending"
+           and new_r2.head(late_key).status == 200 and w.request("GET", "/__internal/test/counters").json.get("r2DeleteKeys", 0) == 0,
+           (ra.status, pr.status, rcpl.status, rs.status, late_row, new_r2.head(late_key).status, w.request("GET", "/__internal/test/counters").json))
+
         before_pg = pg_ids(); before_old = old_keys(); before_r2 = r2_keys()
-        ok("rehearsal state: 5 added, 2 deleted, R2/Spaces differ",
-           len(new_ids) == 5 and {f"vtodo/{i}" for i in new_ids}.issubset(before_r2) and set(deleted).issubset(before_pg)
+        ok("rehearsal state: 5 ready added, 1 pending upload arrived after close, 2 deleted, R2/Spaces differ",
+           len(new_ids) == 5 and {f"vtodo/{i}" for i in new_ids}.issubset(before_r2) and late_key in before_r2 and late_key not in before_old
+           and set(deleted).issubset(before_pg) and late_id not in before_pg
            and not ({f"vtodo/{i}" for i in deleted} & before_r2)
-           and before_old == {f"vtodo/{i}" for i in old_ids}, (len(new_ids), len(before_pg), len(before_r2), len(before_old)))
+           and before_old == {f"vtodo/{i}" for i in old_ids}, (len(new_ids), len(before_pg), len(before_r2), len(before_old), late_key in before_r2))
 
         # Dry run first: no writes anywhere.
         r = node(["move/back.mjs", "--sqlite", d1, "--dry-run"], r2_env)
-        ok("back dry run plans 5 additions, 2 old row deletions, 5 object copies, no changes",
-           r.returncode == 0 and "add 5 files" in r.stdout and "delete 2 old Postgres rows" in r.stdout and "copy 5 objects" in r.stdout
+        ok("back dry run after close plans 6 additions, 2 old row deletions, 6 object copies, no changes",
+           r.returncode == 0 and "add 6 files" in r.stdout and "delete 2 old Postgres rows" in r.stdout and "copy 6 objects" in r.stdout
            and "no changes made" in r.stdout and pg_ids() == before_pg and old_keys() == before_old and r2_keys() == before_r2,
-           (r.returncode, r.stdout[:600], r.stderr[:400]))
+           (r.returncode, r.stdout[:700], r.stderr[:400]))
 
         # Never overwrite an old object: plant different bytes at one new key in old Spaces; dry-run/apply must refuse.
         conflict_key = f"vtodo/{next(iter(new_ids))}"
@@ -118,9 +152,14 @@ def main():
         r = node(["move/back.mjs", "--sqlite", d1, "--apply"], r2_env)
         ok("back apply succeeds and verifies", r.returncode == 0 and "Back applied" in r.stdout and "verified" in r.stdout, (r.returncode, r.stdout, r.stderr))
         after_pg = pg_ids(); after_old = old_keys(); after_r2 = r2_keys(); d1_files = d1_rows()
-        ok("old Postgres files now match new D1 exactly (4 - 2 + 5 = 7)",
-           after_pg == {f["id"] for f in d1_files} and len(after_pg) == 7 and after_r2 == {f"vtodo/{f['id']}" for f in d1_files},
+        ok("old Postgres files now match new D1 exactly (4 - 2 + 5 + 1 pending = 8)",
+           after_pg == {f["id"] for f in d1_files} and len(after_pg) == 8 and after_r2 == {f"vtodo/{f['id']}" for f in d1_files},
            (len(after_pg), len(d1_files), len(after_r2)))
+        ok("upload that arrived between close and back is in old Postgres (pending) and old Spaces",
+           next(f for f in d1_files if f["id"] == late_id)["status"] == "pending"
+           and old_spaces.head(late_key).status == 200 and old_spaces.get(late_key).raw == late_data
+           and pg.psql(f"SELECT status FROM files WHERE id = '{late_id}'") == "pending",
+           (next(f for f in d1_files if f["id"] == late_id), old_spaces.head(late_key).status))
         exp2_path = os.path.join(work, "exp2.json")
         r = node(["move/export.mjs", exp2_path], r2_env); assert r.returncode == 0, r.stderr
         exp2 = json.load(open(exp2_path))
@@ -128,14 +167,15 @@ def main():
         fields = ["id", "app_id", "owner", "filename", "content_type", "size", "status", "created_at", "completed_at"]
         ok("every old Postgres row matches D1 by content after back",
            all(all(pg_files[f["id"]][k] == f[k] for k in fields) for f in d1_files), [(f["id"], pg_files.get(f["id"]), f) for f in d1_files if pg_files.get(f["id"]) != f][:1])
-        # Old Spaces never loses or overwrites old objects: 4 old (including 2 deleted) + 5 new = 9.
-        ok("old Spaces kept all 4 old objects (deleted 2 included) and received 5 new objects",
-           after_old == before_old | {f"vtodo/{i}" for i in new_ids} and len(after_old) == 9, (len(after_old), sorted(after_old - before_old)))
+        # Old Spaces never loses or overwrites old objects: 4 old (including 2 deleted) + 6 new = 10.
+        ok("old Spaces kept all 4 old objects (deleted 2 included) and received 6 new objects",
+           after_old == before_old | {f"vtodo/{i}" for i in new_ids} | {late_key} and len(after_old) == 10, (len(after_old), sorted(after_old - before_old)))
         ok("deleted old Spaces objects still hold their original bytes",
            all(old_spaces.get(f"vtodo/{i}").raw == old_ids[i] for i in deleted))
-        ok("new objects in old Spaces match R2 bytes and type",
+        ok("new objects in old Spaces match R2 bytes and type (including the late upload)",
            all(old_spaces.get(f"vtodo/{i}").raw == data and old_spaces.get(f"vtodo/{i}").header("content-type") == "image/png"
-               for i, data in new_ids.items()))
+               for i, data in new_ids.items())
+           and old_spaces.get(late_key).raw == late_data and old_spaces.get(late_key).header("content-type") == "image/png")
         ok("every R2 object exists identically in old Spaces",
            all(old_spaces.get(k).raw == new_r2.get(k).raw for k in after_r2))
     finally:
