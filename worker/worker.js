@@ -5,6 +5,69 @@ import app from "./build/worker.js";
 import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
 
 let envSingleton = null;
+const counters = { r2Read: 0, r2Head: 0, r2DeleteCalls: 0, r2DeleteKeys: 0, d1Statements: 0 };
+const gates = new Map();
+
+function wrapStatement(stmt) {
+	return new Proxy(stmt, {
+		get(target, prop) {
+			if (prop === "bind") return (...args) => wrapStatement(target.bind(...args));
+			if (prop === "run" || prop === "all" || prop === "first" || prop === "raw" || prop === "exec") {
+				return (...args) => { counters.d1Statements += 1; return target[prop](...args); };
+			}
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+}
+function instrumentEnv(env) {
+	if (!env.DB) return env;
+	const db = new Proxy(env.DB, {
+		get(target, prop) {
+			if (prop === "prepare") return (sql) => wrapStatement(target.prepare(sql));
+			if (prop === "batch") return (stmts) => { counters.d1Statements += 1; return target.batch(stmts); };
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+	return new Proxy(env, {
+		get(target, prop) {
+			if (prop === "DB") return db;
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+}
+function testControl(request, url) {
+	const p = url.pathname;
+	if (p === "/__internal/test/counters") {
+		return new Response(JSON.stringify(counters), { headers: { "content-type": "application/json" } });
+	}
+	if (p === "/__internal/test/reset") {
+		for (const k of Object.keys(counters)) counters[k] = 0;
+		return new Response("ok");
+	}
+	if (p === "/__internal/test/gate") {
+		const point = url.searchParams.get("point") ?? "";
+		const action = url.searchParams.get("action") ?? "status";
+		const gate = gates.get(point);
+		if (action === "hold") {
+			gates.set(point, { mode: "hold", arrived: 0, waiters: [] });
+			return new Response(JSON.stringify({ point, mode: "hold" }), { headers: { "content-type": "application/json" } });
+		}
+		if (action === "pass") {
+			gates.delete(point);
+			if (gate) { gate.mode = "pass"; for (const r of gate.waiters) r(); gate.waiters = []; }
+			return new Response("ok");
+		}
+		if (action === "release") {
+			if (gate) { gate.mode = "pass"; for (const r of gate.waiters) r(); gate.waiters = []; }
+			return new Response("ok");
+		}
+		return new Response(JSON.stringify({ point, arrived: gate?.arrived ?? 0, held: gate?.mode === "hold" }), { headers: { "content-type": "application/json" } });
+	}
+	return new Response("not found", { status: 404 });
+}
 
 const enc = new TextEncoder();
 const encAws = (v) =>
@@ -77,11 +140,40 @@ installOutboundFetch({
 		try { url = new URL(typeof input === "string" || input instanceof URL ? input : input.url); } catch { return undefined; }
 		if (url.hostname === "r2.internal") {
 			const key = url.searchParams.get("key") ?? "";
+			if (url.pathname === "/head") {
+				counters.r2Head += 1;
+				const obj = await envSingleton.FILES.head(key);
+				if (!obj) return new Response("not found", { status: 404 });
+				let ct = "application/octet-stream";
+				try {
+					if (obj.httpMetadata?.contentType) ct = obj.httpMetadata.contentType;
+					else if (typeof obj.writeHttpMetadata === "function") {
+						const h = new Headers(); obj.writeHttpMetadata(h);
+						ct = h.get("content-type") || ct;
+					}
+				} catch {}
+				return new Response(JSON.stringify({ size: Number(obj.size), content_type: ct }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			if (url.pathname === "/delete") {
+				counters.r2DeleteCalls += 1;
+				counters.r2DeleteKeys += 1;
+				await envSingleton.FILES.delete(key);
+				return new Response(null, { status: 204 });
+			}
+			counters.r2Read += 1;
 			const offset = Number(url.searchParams.get("offset") ?? 0);
 			const length = Number(url.searchParams.get("length") ?? 0);
 			const obj = await envSingleton.FILES.get(key, { range: length > 0 ? { offset, length } : undefined });
 			if (!obj) return new Response("not found", { status: 404 });
 			return new Response(await obj.arrayBuffer(), { status: 200, headers: { "content-type": "application/octet-stream" } });
+		}
+		if (url.hostname === "pause.internal") {
+			const point = url.searchParams.get("point") ?? "";
+			const gate = gates.get(point);
+			if (!gate || gate.mode !== "hold") return new Response(null, { status: 204 });
+			gate.arrived += 1;
+			while (gates.get(point) === gate && gate.mode === "hold") await new Promise((resolve) => setTimeout(resolve, 10));
+			return new Response(null, { status: 204 });
 		}
 		if (url.hostname === "presign.internal") {
 			try {
@@ -104,10 +196,12 @@ function cleanHeaders(headers) {
 
 async function handle(request, env, ctx) {
 	envSingleton = env;
+	const hooks = String(env.VUP_TEST_HOOKS ?? "") === "1";
 	const headers = cleanHeaders(request.headers);
 	headers.set("x-vupload-now", String(Math.floor(Date.now() / 1000)));
 	headers.set("x-vupload-now-us", String(Date.now() * 1000));
 	const url = new URL(request.url);
+	if (hooks && url.pathname.startsWith("/__internal/test/")) return testControl(request, url);
 	const knownMethod = request.method === "GET" || request.method === "HEAD" || request.method === "POST" || request.method === "PUT" || request.method === "PATCH" || request.method === "DELETE";
 	if (!knownMethod) {
 		return new Response(JSON.stringify({ error: { code: "not_found", message: "no such endpoint" } }) + "\n", {
@@ -118,7 +212,8 @@ async function handle(request, env, ctx) {
 	let response;
 	try {
 		const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
-		response = await app.fetch(new Request(url, { method: request.method, headers, body }), env, ctx);
+		const appEnv = hooks ? instrumentEnv(env) : env;
+		response = await app.fetch(new Request(url, { method: request.method, headers, body }), appEnv, ctx);
 	} catch (e) {
 		console.error("vupload: request failed:", e?.stack ?? e);
 		return new Response(JSON.stringify({ error: { code: "internal", message: "internal error" } }) + "\n", {
@@ -138,7 +233,7 @@ export default {
 	async scheduled(event, env, ctx) {
 		envSingleton = env;
 		try {
-			const res = await app.fetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers: { "x-vupload-internal": "1", "x-vupload-now": String(Math.floor(Date.now() / 1000)), "x-vupload-now-us": String(Date.now() * 1000) } }), env, ctx);
+			const res = await app.fetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers: { "x-vupload-internal": "1", "x-vupload-now": String(Math.floor(Date.now() / 1000)), "x-vupload-now-us": String(Date.now() * 1000) } }), String(env.VUP_TEST_HOOKS ?? "") === "1" ? instrumentEnv(env) : env, ctx);
 			if (res.status >= 500) console.error("vupload sweep answered", res.status);
 		} catch (e) {
 			console.error("vupload sweep failed:", e?.message ?? e);

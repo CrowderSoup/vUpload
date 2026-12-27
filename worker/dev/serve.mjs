@@ -33,6 +33,7 @@ const env = {
 	R2_REGION: { type: "text", value: "auto" },
 	R2_ACCESS_KEY_ID: { type: "text", value: cfg.accessKey },
 	R2_SECRET_ACCESS_KEY: { type: "text", value: cfg.secretKey },
+	VUP_TEST_HOOKS: { type: "text", value: cfg.testHooks === false ? "0" : "1" },
 };
 const mf = new Miniflare({
 	host: "127.0.0.1",
@@ -59,6 +60,7 @@ function splitSql(sql) {
 		if (c === "'" || c === '"') { quote = c; buf += c; continue; }
 		if (c === ";") {
 			const t = buf.trim();
+			if (/^CREATE\s+TRIGGER\b/i.test(t) && !/\bEND\s*$/i.test(t)) { buf += c; continue; }
 			if (t.length) out.push(t);
 			buf = "";
 		} else buf += c;

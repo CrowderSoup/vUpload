@@ -5,9 +5,3 @@ pub service Db {
     fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
     fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
 }
-
-@derive(artery.R2) @artery.binding("FILES")
-pub service Files {
-    fn head(key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
-    fn delete(key: str) fails { artery.BindingError };
-}

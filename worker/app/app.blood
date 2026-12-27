@@ -19,7 +19,7 @@ pub service Site {
     fn patch(req: artery.Request, path: str) -> artery.Response fails { artery.BindingError };
 }
 
-pub layer Site.Live: Site needs { Db, Files, artery.Vars, artery.Crypto, artery.Fetch, artery.RequestData } {
+pub layer Site.Live: Site needs { Db, artery.Vars, artery.Crypto, artery.Fetch, artery.RequestData } {
     fn get(req: artery.Request, path: str) -> artery.Response fails { artery.BindingError } {
         let _ = path
         vup_dispatch(req)?

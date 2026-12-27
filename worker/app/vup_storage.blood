@@ -1,0 +1,72 @@
+/// R2 operations and per-file claims for D1. Object calls go through worker.js's internal R2
+/// bridge so they can be counted in tests and because Artery's R2 service only deletes one key.
+namespace vupload
+
+pub const LOCK_LEASE_US: i64 = 60 * 1000000
+
+pub struct ObjInfo {
+    pub size: u64 = 0
+    pub content_type: str = ""
+}
+
+pub fn r2_head(key: str) -> Option<ObjInfo> needs { artery.Fetch } fails { artery.BindingError } {
+    let url = "http://r2.internal/head?key=${vsuite.url_encode(key)}"
+    let res = artery.Fetch.send(artery.Request { method: "GET", url: url })?
+    if res.status == 404 { return .None }
+    if res.status != 200 {
+        fail artery.BindingError { binding: "r2", reason: "head answered ${res.status}" }
+    }
+    let v = vsuite.parsed(res.text_body()) ?? std.json.Value.Null
+    let size: i64 = vsuite.int_at(v.clone(), "size") ?? 0
+    let ct: str = vsuite.text_at(v, "content_type") ?? ""
+    .Some(ObjInfo { size: size.to_u64(), content_type: ct })
+}
+
+pub fn r2_delete(key: str) needs { artery.Fetch } fails { artery.BindingError } {
+    let url = "http://r2.internal/delete?key=${vsuite.url_encode(key)}"
+    let res = artery.Fetch.send(artery.Request { method: "POST", url: url })?
+    if res.status != 204 && res.status != 200 {
+        fail artery.BindingError { binding: "r2", reason: "delete answered ${res.status}" }
+    }
+}
+
+pub fn r2_delete_many(keys: Vec<str>) needs { artery.Fetch } fails { artery.BindingError } {
+    if keys.len() == 0 { return }
+    let quoted: Vec<str> = []
+    for k in keys { quoted.push(vsuite.quoted(k)) }
+    let body = "[${std.text.join(quoted, ",")}]"
+    let h = artery.Headers.new()
+    h.set("content-type", "application/json")
+    let res = artery.Fetch.send(artery.Request { method: "POST", url: "http://r2.internal/delete-many", headers: h, body: std.bytes.of_str(body) })?
+    if res.status != 204 && res.status != 200 {
+        fail artery.BindingError { binding: "r2", reason: "delete-many answered ${res.status}" }
+    }
+}
+
+/// Test-only pause barrier; no-op unless the local check server sets VUP_TEST_HOOKS.
+pub fn pause_point(point: str) needs { artery.Fetch, artery.Vars } {
+    if (artery.Vars.get("VUP_TEST_HOOKS") ?? "") != "1" { return }
+    let _: Option<artery.Response> = try {
+        .Some(artery.Fetch.send(artery.Request { method: "POST", url: "http://pause.internal/?point=${vsuite.url_encode(point)}" })?)
+    } catch { artery.BindingError { .. } => .None }
+}
+
+pub fn acquire_lock(file_id: str, now_us: i64) -> Option<str> needs { Db, artery.Crypto } fails { artery.BindingError } {
+    let token = vsuite.new_id()?
+    let until = now_us + LOCK_LEASE_US
+    let attempts: u64 = 0
+    while attempts < 500 {
+        let _ = Db.run("DELETE FROM file_locks WHERE file_id = ? AND until <= ?", [vsuite.text(file_id.clone()), vsuite.int(now_us)])?
+        let ins = Db.run("INSERT OR IGNORE INTO file_locks (file_id, token, until) VALUES (?, ?, ?)", [
+            vsuite.text(file_id.clone()), vsuite.text(token.clone()), vsuite.int(until),
+        ])?
+        if ins.changes == 1 { return .Some(token) }
+        let _ = artery.wait_ms(20)?
+        attempts += 1
+    }
+    .None
+}
+
+pub fn release_lock(file_id: str, token: str) needs { Db } fails { artery.BindingError } {
+    let _ = Db.run("DELETE FROM file_locks WHERE file_id = ? AND token = ?", [vsuite.text(file_id), vsuite.text(token)])?
+}

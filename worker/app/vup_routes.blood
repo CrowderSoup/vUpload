@@ -197,7 +197,7 @@ fn presign_get(key: str, ttl: i64, ctype: str, disposition: str) -> Option<str> 
     presign(o.done())?
 }
 
-fn create_upload(req: artery.Request, app: App, now: i64) -> artery.Response needs { Db, Files, artery.Crypto, artery.Fetch } fails { artery.BindingError } {
+fn create_upload(req: artery.Request, app: App, now: i64) -> artery.Response needs { Db, artery.Crypto, artery.Fetch } fails { artery.BindingError } {
     let req_json = match parse_upload_req(req.text()) {
         .Ok(v) => v,
         .Err(msg) => return err_response(400, "invalid_request", msg),
@@ -263,14 +263,15 @@ fn lookup(req: artery.Request, app: App, raw_id: str) -> Result<FileRow, artery.
     }
 }
 
-fn complete_upload(req: artery.Request, app: App, raw_id: str, now: i64) -> artery.Response needs { Db, Files, artery.Fetch } fails { artery.BindingError } {
-    let f = match lookup(req, app.clone(), raw_id)? {
-        .Ok(f) => f,
-        .Err(res) => return res,
+fn complete_locked(app: App, file_id: str, now: i64) -> artery.Response needs { Db, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let f = match get_file_for_app(app.clone(), file_id)? {
+        .Some(f) => f,
+        .None => return err_response(404, "not_found", "no such file"),
     }
     if f.status == "ready" { return json_response(200, file_json(f)) }
+    pause_point("complete.locked")
     let key = "${f.app_name}/${f.id}"
-    let info = match Files.head(key.clone())? {
+    let info = match r2_head(key.clone())? {
         .Some(i) => i,
         .None => return err_response(409, "upload_missing", "nothing has been uploaded to this file yet"),
     }
@@ -286,19 +287,48 @@ fn complete_upload(req: artery.Request, app: App, raw_id: str, now: i64) -> arte
         }
     }
     if mut_reason.len() > 0 {
-        Files.delete(key.clone())?
+        pause_point("complete.before_reject_delete")
+        r2_delete(key.clone())?
+        pause_point("complete.after_reject_delete")
         let _ = Db.run("DELETE FROM files WHERE id = ? AND app_id = ?", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
         let res = err_response(422, "upload_rejected", "the upload was deleted: ${mut_reason}")
         res.log = "upload rejected app=${app.name} file=${f.id} reason=${mut_reason}"
         return res
     }
+    pause_point("complete.before_mark")
     let done_at = iso_us_fixed(now)
-    let _ = Db.run("UPDATE files SET status = 'ready', completed_at = ? WHERE id = ? AND app_id = ? AND status = 'pending'", [
-        vsuite.text(done_at), vsuite.text(f.id.clone()), vsuite.int(app.id),
+    let upd = Db.run("UPDATE files SET status = 'ready', completed_at = ? WHERE id = ? AND app_id = ? AND status = 'pending'", [
+        vsuite.text(done_at.clone()), vsuite.text(f.id.clone()), vsuite.int(app.id),
     ])?
-    match get_file_for_app(app, f.id.clone())? {
-        .Some(ready) => json_response(200, file_json(ready)),
-        .None => err_response(404, "not_found", "no such file"),
+    if upd.changes == 0 {
+        match get_file_for_app(app, f.id.clone())? {
+            .Some(ready) => return json_response(200, file_json(ready)),
+            .None => return err_response(404, "not_found", "no such file"),
+        }
+    }
+    let ready = FileRow {
+        id: f.id.clone(), app_id: f.app_id, app_name: f.app_name.clone(), owner: f.owner.clone(),
+        filename: f.filename.clone(), content_type: f.content_type.clone(), size: f.size,
+        status: "ready", created_at: f.created_at.clone(), completed_at: done_at,
+    }
+    json_response(200, file_json(ready))
+}
+
+fn complete_upload(req: artery.Request, app: App, raw_id: str, now: i64) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let f = match lookup(req, app.clone(), raw_id)? {
+        .Ok(f) => f,
+        .Err(res) => return res,
+    };
+    let .Some(token) = acquire_lock(f.id.clone(), now)? else {
+        fail artery.BindingError { binding: "lock", reason: "timed out waiting for file lock" }
+    };
+    let result: Result<artery.Response, artery.BindingError> = try {
+        .Ok(complete_locked(app.clone(), f.id.clone(), now)?)
+    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
+    let _ = try { release_lock(f.id.clone(), token.clone())?; true } catch { artery.BindingError { .. } => false };
+    match result {
+        .Ok(r) => r,
+        .Err(e) => fail e,
     }
 }
 
@@ -327,15 +357,35 @@ fn download_url(req: artery.Request, app: App, raw_id: str, now: i64) -> artery.
     }
 }
 
-fn delete_file(req: artery.Request, app: App, raw_id: str) -> artery.Response needs { Db, Files } fails { artery.BindingError } {
+fn delete_locked(app: App, file_id: str) -> artery.Response needs { Db, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let f = match get_file_for_app(app.clone(), file_id)? {
+        .Some(f) => f,
+        .None => return err_response(404, "not_found", "no such file"),
+    }
+    let key = "${f.app_name}/${f.id}"
+    pause_point("delete.locked")
+    r2_delete(key)?
+    pause_point("delete.after_object")
+    let _ = Db.run("DELETE FROM files WHERE id = ? AND app_id = ?", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
+    no_content()
+}
+
+fn delete_file(req: artery.Request, app: App, raw_id: str, now: i64) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     let f = match lookup(req, app.clone(), raw_id)? {
         .Ok(f) => f,
         .Err(res) => return res,
+    };
+    let .Some(token) = acquire_lock(f.id.clone(), now)? else {
+        fail artery.BindingError { binding: "lock", reason: "timed out waiting for file lock" }
+    };
+    let result: Result<artery.Response, artery.BindingError> = try {
+        .Ok(delete_locked(app.clone(), f.id.clone())?)
+    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
+    let _ = try { release_lock(f.id.clone(), token.clone())?; true } catch { artery.BindingError { .. } => false };
+    match result {
+        .Ok(r) => r,
+        .Err(e) => fail e,
     }
-    let key = "${f.app_name}/${f.id}"
-    Files.delete(key)?
-    let _ = Db.run("DELETE FROM files WHERE id = ? AND app_id = ?", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
-    no_content()
 }
 
 fn route_seg(raw: str) -> bool {
@@ -360,24 +410,43 @@ fn usage(req: artery.Request, app: App, raw_owner: str) -> artery.Response needs
     json_response(200, o.done())
 }
 
-fn remove_file_row(f: FileRow) -> bool needs { Db, Files } fails { artery.BindingError } {
+fn delete_locked_by_id(app: App, file_id: str) -> bool needs { Db, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let f = match get_file_for_app(app.clone(), file_id)? {
+        .Some(f) => f,
+        .None => return false,
+    };
     let key = "${f.app_name}/${f.id}"
-    Files.delete(key)?
-    let _ = Db.run("DELETE FROM files WHERE id = ?", [vsuite.text(f.id.clone())])?
-    true
+    pause_point("owner.locked")
+    r2_delete(key)?
+    pause_point("owner.after_object")
+    let del = Db.run("DELETE FROM files WHERE id = ? AND app_id = ?", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
+    del.changes > 0
 }
 
-fn delete_owner(req: artery.Request, app: App, raw_owner: str) -> artery.Response needs { Db, Files } fails { artery.BindingError } {
+fn delete_one_locked(app: App, file_id: str, now: i64) -> bool needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let .Some(token) = acquire_lock(file_id.clone(), now)? else {
+        fail artery.BindingError { binding: "lock", reason: "timed out waiting for file lock" }
+    };
+    let result: Result<bool, artery.BindingError> = try {
+        .Ok(delete_locked_by_id(app.clone(), file_id.clone())?)
+    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
+    let _ = try { release_lock(file_id.clone(), token.clone())?; true } catch { artery.BindingError { .. } => false };
+    match result {
+        .Ok(b) => b,
+        .Err(e) => fail e,
+    }
+}
+
+fn delete_owner(req: artery.Request, app: App, raw_owner: str, now: i64) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     let owner = decode_owner(raw_owner)
     if !valid_owner(owner.clone()) { return err_response(400, "invalid_request", "invalid owner") }
     let deleted: i64 = 0
     while true {
-        let rows = Db.query("SELECT ${FILE_COLS} FROM files f JOIN apps a ON a.id = f.app_id WHERE f.app_id = ? AND f.owner = ? ORDER BY f.created_at LIMIT 200", [vsuite.int(app.id), vsuite.text(owner.clone())])?
+        let rows = Db.query("SELECT id FROM files WHERE app_id = ? AND owner = ? ORDER BY created_at LIMIT 200", [vsuite.int(app.id), vsuite.text(owner.clone())])?
         if rows.len() == 0 { break }
         for r in rows {
-            let f = file_from_row(r)
-            let _ = remove_file_row(f)?
-            deleted += 1
+            let file_id = r.text("id")
+            if delete_one_locked(app.clone(), file_id, now)? { deleted += 1 }
         }
     }
     let o = JObj.new()
@@ -388,16 +457,40 @@ fn delete_owner(req: artery.Request, app: App, raw_owner: str) -> artery.Respons
     res
 }
 
-fn sweep(now: i64) -> i64 needs { Db, Files } fails { artery.BindingError } {
+fn sweep_locked(file_id: str, cutoff: str) -> bool needs { Db, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let rows = Db.query("SELECT f.id, a.name AS app_name FROM files f JOIN apps a ON a.id = f.app_id WHERE f.id = ? AND f.status = 'pending' AND f.created_at < ?", [vsuite.text(file_id.clone()), vsuite.text(cutoff.clone())])?
+    if rows.len() == 0 { return false }
+    let key = "${rows[0].text("app_name")}/${file_id}"
+    pause_point("sweep.locked")
+    r2_delete(key)?
+    pause_point("sweep.after_object")
+    let del = Db.run("DELETE FROM files WHERE id = ? AND status = 'pending'", [vsuite.text(file_id)])?
+    del.changes > 0
+}
+
+fn sweep_one_locked(file_id: str, now: i64, cutoff: str) -> bool needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let .Some(token) = acquire_lock(file_id.clone(), now)? else {
+        fail artery.BindingError { binding: "lock", reason: "timed out waiting for file lock" }
+    };
+    let result: Result<bool, artery.BindingError> = try {
+        .Ok(sweep_locked(file_id.clone(), cutoff.clone())?)
+    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
+    let _ = try { release_lock(file_id.clone(), token.clone())?; true } catch { artery.BindingError { .. } => false };
+    match result {
+        .Ok(b) => b,
+        .Err(e) => fail e,
+    }
+}
+
+fn sweep(now: i64) -> i64 needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     let deleted: i64 = 0
     let cutoff = iso_us_fixed(now - PENDING_TTL_US)
     while true {
-        let rows = Db.query("SELECT ${FILE_COLS} FROM files f JOIN apps a ON a.id = f.app_id WHERE f.status = 'pending' AND f.created_at < ? ORDER BY f.created_at LIMIT 200", [vsuite.text(cutoff.clone())])?
+        let rows = Db.query("SELECT id FROM files WHERE status = 'pending' AND created_at < ? ORDER BY created_at LIMIT 200", [vsuite.text(cutoff.clone())])?
         if rows.len() == 0 { break }
         for r in rows {
-            let f = file_from_row(r)
-            let _ = remove_file_row(f)?
-            deleted += 1
+            let file_id = r.text("id")
+            if sweep_one_locked(file_id, now, cutoff.clone())? { deleted += 1 }
         }
     }
     deleted
@@ -455,7 +548,7 @@ fn clean_redirect(location: str) -> artery.Response {
     res
 }
 
-fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, Files, artery.Crypto, artery.Fetch, artery.RequestData } fails { artery.BindingError } {
+fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars, artery.RequestData } fails { artery.BindingError } {
     let p = artery.Request.path(req.clone())
     if has_bad_escape(p.clone()) { return bad_escape_response() }
     let cleaned = clean_path(p.clone())
@@ -501,7 +594,7 @@ fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, Files, art
     }
     if m == "DELETE" && p.starts_with("/v1/files/") {
         let rest = p[10..].clone()
-        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { return delete_file(req, app, rest)? }
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { return delete_file(req, app, rest, now)? }
         return err_response(404, "not_found", "no such endpoint")
     }
     if m == "POST" && p.starts_with("/v1/files/") && p.ends_with("/complete") {
@@ -516,7 +609,7 @@ fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, Files, art
     }
     if m == "DELETE" && p.starts_with("/v1/owners/") {
         let rest = p[11..].clone()
-        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { return delete_owner(req, app, rest)? }
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { return delete_owner(req, app, rest, now)? }
         return err_response(404, "not_found", "no such endpoint")
     }
     // POST /v1/files/<id>/complete reaches here because `known` above only listed GET/DELETE files;
@@ -524,7 +617,7 @@ fn dispatch_inner(req: artery.Request) -> artery.Response needs { Db, Files, art
     err_response(404, "not_found", "no such endpoint")
 }
 
-pub fn vup_dispatch(req: artery.Request) -> artery.Response needs { Db, Files, artery.Crypto, artery.Fetch, artery.RequestData } fails { artery.BindingError } {
+pub fn vup_dispatch(req: artery.Request) -> artery.Response needs { Db, artery.Crypto, artery.Fetch, artery.Vars, artery.RequestData } fails { artery.BindingError } {
     try { dispatch_inner(req)? } catch {
         artery.BindingError { reason } => {
             let res = err_response(500, "internal", "internal error")
