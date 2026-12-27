@@ -154,6 +154,27 @@ Laptop/operator settings: `DATABASE_URL` (read-only role for export), `SPACES_EN
 migration token); `VUPLOAD_D1_ID` and `cf auth login` for `load.mjs --d1-id` and admin commands.
 Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only hashes move.
 
+## One window with vTodo and vHub
+
+The new vUpload has no public address: only Workers with a service binding reach it. vTodo and vHub on the
+old server can't, so the moment the old vUpload stops they lose attachments and photos. Therefore
+**vUpload, vTodo and vHub move in one window, and go back together**. There is no moment at which one of them
+runs on the old server and another one of them on Cloudflare with people using it.
+
+| | vUpload | vTodo | vHub |
+|---|---|---|---|
+| Before the window | steps 1 and 2 below | its own rehearsal and first pass, deployed closed | the same |
+| 1. Everybody out | | old vTodo closed, no writes | old vHub closed, no writes |
+| 2. Freeze | step 3: old vUpload stops, after the other two | | |
+| 3. Last pass | step 4 | its last export, load and verify | the same |
+| 4. Open marker | step 5, first of the three | after vUpload: its binding points at the new vUpload | the same |
+| 5. Backup proven | step 6 | its own | its own, and only with vUpload's proven |
+| 6. Names | none, it has no address | together with vHub | together with vTodo |
+
+If one of the three can't go on before row 6, none does: close those that have the marker, and start the three old
+ones again. Nobody has used the new ones, so nothing is lost. After row 6 the way back is also one window, see
+"Rollback".
+
 ## Order of steps
 
 1. **Prepare** on the new side only: create the R2 bucket, apply the CORS rule above, create the D1
@@ -170,9 +191,8 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
    Uploads/sweeps/deletes during this pass may make this snapshot stale; pass 2 fixes that.
    Do not pass `--prune` while the old app is live. The new Worker is closed (503 on `/v1/`, sweep
    does nothing) and keeps refusing move/load tools until the explicit open in step 5.
-3. **Freeze the old service:** stop the old Go vUpload container (or remove its route/service so it
-   cannot change rows or objects). Apps may show a short upload/download error during the cutover
-   window.
+3. **Freeze the old service**, after old vTodo and old vHub are closed: stop the old Go vUpload container (or remove its route/service so it
+   cannot change rows or objects).
 4. **Short second pass after the old service stops:**
    - `DATABASE_URL=... node worker/move/export.mjs pass2.json`
    - `node worker/move/load.mjs pass2.json --d1-id "$VUPLOAD_D1_ID"`
@@ -188,12 +208,24 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
 5. **Open explicitly, then switch apps:** only after step 4 verification passes, run
    `DATABASE_URL=... SPACES_* R2_* node worker/move/open.mjs --d1-id "$VUPLOAD_D1_ID"` (it reruns
    `verify.mjs` itself and writes the open marker only on success; if verification fails the Worker
-   stays 503 and the sweep still does nothing). Then point vTodo/vHub's `VUPLOAD` service binding at
+   stays 503 and the sweep still does nothing). Pass it the same `--confirm-old-missing` ids as `verify.mjs`, and
+   **write those ids down in the log of the move: `back.mjs` needs them too.** Then point vTodo/vHub's `VUPLOAD` service binding at
    the new Worker and deploy them (existing `VUPLOAD_APP_KEY` values unchanged; vTodo browser
    uploads continue from the same origins). Check `/healthz`, one upload/complete/download/delete,
    owner usage/delete, and a scheduled sweep in the new Worker. Only now can new writes begin, and
    load/copy/verify refuse to run again.
-6. **After cutover:** keep old Postgres/Spaces read-only for the rollback window; revoke temporary
+6. **Backup, before the names of vTodo and vHub move.** vUpload makes no export before its open marker, so this is
+   the first moment it can. Let the nightly export run once (its schedule is `0 3 * * *` UTC; for today, add a schedule a
+   few minutes ahead in `cloudflare.config.ts`, deploy, and take it out again afterwards), switch `vupload` on in the
+   backup, and prove one backup: `vSuite-blood/common/backup/README.md`, "Switching an app on". vHub's photos are in this
+   bucket, so vHub's own backup counts only together with this one.
+7. **For the two weeks in which going back is possible, don't change apps**: no `apps update`, no `apps rotate-key`.
+   `back.mjs` refuses when an app that the old Postgres has is different on the new side (new apps are fine, they are
+   copied). If a key has leaked and has to be rotated anyway, rotate it, and give the old Postgres the same row at once,
+   with the values `apps` has in D1:
+   `UPDATE apps SET key_hash = decode('<key_hash>', 'hex'), key_rotated_at = '<key_rotated_at>' WHERE id = <id>;`
+   (for a limit or type: that column). Then `back.mjs --dry-run` has to get past the apps after a `close`.
+8. **After cutover:** keep old Postgres/Spaces read-only for the rollback window; revoke temporary
    migration credentials; run the Cloudflare probe below on the test deployment before trusting
    production behavior. Because new writes begin in step 5, `verify.mjs` is a point-in-time check
    from step 4.
@@ -203,11 +235,14 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
 - **Before step 5** (nothing written to the new Worker): restart the old Go vUpload service and
   point app bindings back to it. Old Postgres and Spaces were never modified, so nothing is lost.
   The R2/D1 objects can be discarded or left as a stale copy.
-- **After step 5** (new Worker has accepted writes, within the two-week window): keep the old
-  server as it was, then close the new app first:
+- **After step 5** (new Worker has accepted writes, within the two-week window): vTodo and vHub go back in the
+  same window. Close those two first, so that nothing uploads any more, then vUpload; take vUpload back first,
+  then vTodo and vHub, and start the old ones in that order too. Never one alone: the old vTodo and vHub can't reach the
+  new vUpload. Keep the old server as it was, then close the new app first:
   `node worker/move/close.mjs --d1-id "$VUPLOAD_D1_ID"`. `/v1/` answers 503 with `Retry-After`
   again and the sweep/nightly export jobs do nothing. Run `back.mjs --dry-run` first and check its
-  plan (it refuses while the app is still open), then `back.mjs --apply`. It copies objects for new
+  plan (it refuses while the app is still open), then `back.mjs --apply`, both with the same `--confirm-old-missing` ids that `open.mjs` got: a file neither
+  side has doesn't stop them then. It copies objects for new
   files from R2 to Spaces first (refusing to overwrite any existing old object with different
   bytes), brings added/changed file rows and added apps to old Postgres, deletes old Postgres rows
   for files deleted since opening (their old Spaces objects are never deleted), and verifies every
