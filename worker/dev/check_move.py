@@ -177,8 +177,8 @@ def main():
         r = run_tool("load.mjs", [exp2_path, "--sqlite", d1_sqlite(state)], db_url, s3, "vupload-r2")
         ok("second loader pass updates D1 rows and sequence repeatably", r.returncode == 0 and "Loaded and verified 2 apps and 29 files" in r.stdout, (r.stdout, r.stderr))
 
-        def verify():
-            return run_tool("verify.mjs", ["--sqlite", d1_sqlite(state)], db_url, s3, "vupload-r2")
+        def verify(extra=None):
+            return run_tool("verify.mjs", ["--sqlite", d1_sqlite(state)] + (extra or []), db_url, s3, "vupload-r2")
         rv = verify()
         ok("verify passes rows, sequence and objects (size, type, sha256) both directions",
            rv.returncode == 0 and "Verified 2 apps, 29 files, sequence next=5" in rv.stdout and "and 28 objects" in rv.stdout, (rv.stdout, rv.stderr))
@@ -231,6 +231,27 @@ def main():
         rn = verify(); ok("verify refuses missing target object for extra source (both directions)", rn.returncode != 0 and "missing object vtodo/source-only" in rn.stderr, rn.stderr[:200])
         source_edit('await sourceStore().delete("vtodo/source-only")')
         rv = verify(); ok("verify passes again after all restorations", rv.returncode == 0, (rv.stdout, rv.stderr))
+
+        # Every ready file's object must exist. If the old server already misses one, it is a known
+        # old fault that has to be confirmed by id (not a silent pass).
+        ready = next(f for f in exp2["files"] if f["status"] == "ready")
+        rkey = f"vtodo/{ready['id']}"
+        saved = s3_node(f'import {{sourceStore}} from "./move/lib.mjs"; const o=await sourceStore().get({json.dumps(rkey)}); console.log(JSON.stringify({{data:o.bytes.toString("base64"), type:o.contentType}}));', s3, "vupload-r2")
+        saved_obj = json.loads(saved)
+        source_edit(f'await sourceStore().delete({json.dumps(rkey)})')
+        target_edit(f'await targetStore().delete({json.dumps(rkey)})')
+        rn = verify()
+        ok("verify refuses ready file whose object is missing, naming it as an old fault to confirm by id",
+           rn.returncode != 0 and "known old fault" in rn.stderr and ready["id"] in rn.stderr and "confirm-old-missing" in rn.stderr, (rn.returncode, rn.stderr[:400]))
+        rn = verify(["--confirm-old-missing", "00000000-0000-4000-8000-000000000000"])
+        ok("verify refuses old fault confirmed with a different id", rn.returncode != 0 and "known old fault" in rn.stderr and ready["id"] in rn.stderr, (rn.returncode, rn.stderr[:300]))
+        rc_ok = run_tool("verify.mjs", ["--sqlite", d1_sqlite(state), "--confirm-old-missing", ready["id"]], db_url, s3, "vupload-r2")
+        ok("verified old fault by id is listed as KNOWN OLD FAULT, not a pass",
+           rc_ok.returncode == 0 and "KNOWN OLD FAULT" in rc_ok.stdout and ready["id"] in rc_ok.stdout and "confirmed old faults" in rc_ok.stdout and "in both directions;" in rc_ok.stdout,
+           (rc_ok.returncode, rc_ok.stdout, rc_ok.stderr))
+        source_edit(f'await sourceStore().put({json.dumps(rkey)}, Buffer.from({json.dumps(saved_obj["data"])}, "base64"), {json.dumps(saved_obj["type"])})')
+        target_edit(f'await targetStore().put({json.dumps(rkey)}, Buffer.from({json.dumps(saved_obj["data"])}, "base64"), {json.dumps(saved_obj["type"])})')
+        rv = verify(); ok("verify passes again after restoring the ready object", rv.returncode == 0, (rv.stdout, rv.stderr))
 
         # Existing app keys keep working because only hashes moved: start Blood Worker on the moved D1/R2.
         w = Worker(state, bucket="vupload-r2")

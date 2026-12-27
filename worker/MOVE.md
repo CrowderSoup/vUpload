@@ -124,7 +124,10 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
    - `SPACES_* R2_* node worker/move/copy.mjs --prune --d1-id "$VUPLOAD_D1_ID"`
    - `DATABASE_URL=... SPACES_* R2_* node worker/move/verify.mjs --d1-id "$VUPLOAD_D1_ID"`
    `verify.mjs` must exit 0: every app/file row by content, the apps sequence continuing from
-   `last_value/is_called`, and every object key in both directions by size, content type and sha256.
+   `last_value/is_called`, every ready file's object existing, and every object key in both
+   directions by size, content type and sha256. If the old server already misses an object for a
+   ready file, verify fails and names it as a known old fault; only a reviewed id passed with
+   `--confirm-old-missing <file-id>` lists it as `KNOWN OLD FAULT` instead of a pass.
    If anything is missing/extra/different, stop here: fix/rerun the passes while the old service is
    frozen and old data is intact. Do not proceed on a failed verification.
 5. **Open explicitly, then switch apps:** only after step 4 verification passes, run
