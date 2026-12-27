@@ -44,6 +44,7 @@ def main():
         c = sqlite3.connect(d1, timeout=20)
         c.execute("INSERT INTO apps (id, name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at) VALUES (1, 'vtodo', ?, 10000000, 100000000, ?, '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')",
                   (hashlib.sha256(KEY.encode()).hexdigest(), json.dumps(["image/png"])))
+        c.execute("INSERT OR IGNORE INTO move_guard (id, opened_at) VALUES (1, '2026-01-01T00:00:00.000000Z')")
         c.commit(); c.close()
         base = f"http://127.0.0.1:{w.port}/cdn-cgi/local/r2/s3"
         s3 = S3Client(base, "vupload-r2")

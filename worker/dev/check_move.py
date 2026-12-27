@@ -236,9 +236,22 @@ def main():
         w = Worker(state, bucket="vupload-r2")
         try:
             chosen = next(f for f in exp2["files"] if f["status"] == "ready")
+            chosen_key = f"vtodo/{chosen['id']}"
+            r = w.request("GET", f"/v1/files/{chosen['id']}", headers={"authorization": "Bearer " + keys["vtodo"]})
+            ok("before open /v1 answers 503 with Retry-After", r.status == 503 and (r.header("retry-after") or "").isdigit() and r.header("content-type") == "application/json", (r.status, r.header("retry-after"), r.body[:120]))
+            # open.mjs must run verify itself and refuse when verification fails.
+            target_edit(f'await targetStore().delete({json.dumps(chosen_key)})')
+            ro = run_tool("open.mjs", ["--sqlite", d1p], db_url, s3, "vupload-r2")
+            ok("open refuses when verification fails and leaves the app closed",
+               ro.returncode != 0 and "verification failed" in ro.stderr and not sqlite_rows(d1p, "SELECT 1 FROM move_guard")
+               and w.request("GET", f"/v1/files/{chosen['id']}", headers={"authorization": "Bearer " + keys["vtodo"]}).status == 503,
+               (ro.returncode, ro.stderr[:240], sqlite_rows(d1p, "SELECT * FROM move_guard")))
+            r = run_tool("copy.mjs", [], db_url, s3, "vupload-r2", {"VUPLOAD_D1_SQLITE": d1_state}); assert r.returncode == 0 and r.stdout.startswith("Copied 1,"), r.stdout
+            ro = run_tool("open.mjs", ["--sqlite", d1p], db_url, s3, "vupload-r2")
+            ok("open runs verify and opens only after it passes", ro.returncode == 0 and "Opened vUpload" in ro.stdout and len(sqlite_rows(d1p, "SELECT 1 FROM move_guard")) == 1, (ro.returncode, ro.stdout[-300:], ro.stderr[-300:]))
             r = w.request("GET", f"/v1/files/{chosen['id']}", headers={"authorization": "Bearer " + keys["vtodo"]})
             ok("old Go app key works on the Blood Worker after the move", r.status == 200 and r.json["filename"] == chosen["filename"], (r.status, r.body[:200]))
-            # Once the new Worker has served an app request, the move/load tools refuse with no force option.
+            # Once opened, load/copy/verify refuse with no force option.
             r = run_tool("load.mjs", [exp2_path, "--sqlite", d1p], db_url, s3, "vupload-r2")
             ok("loader refuses once the new app has been opened for use", r.returncode != 0 and "opened for use" in r.stderr, (r.returncode, r.stderr[:240]))
             r = run_tool("copy.mjs", ["--sqlite", d1p], db_url, s3, "vupload-r2")

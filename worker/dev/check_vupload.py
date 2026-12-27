@@ -212,6 +212,7 @@ def seed_app(server, name, key, max_file=1000, max_owner=1000, types=None):
     db_exec(server, "INSERT INTO apps (name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at) VALUES (?,?,?,?,?,?,?)",
             (name, hashlib.sha256(key.encode()).hexdigest(), max_file, max_owner, json.dumps(types or KNOWN),
              "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"))
+    db_exec(server, "INSERT OR IGNORE INTO move_guard (id, opened_at) VALUES (1, '2026-01-01T00:00:00.000000Z')")
 
 def set_limits(server, name, max_file, max_owner):
     db_exec(server, "UPDATE apps SET max_file_bytes = ?, max_owner_bytes = ? WHERE name = ?", (max_file, max_owner, name))

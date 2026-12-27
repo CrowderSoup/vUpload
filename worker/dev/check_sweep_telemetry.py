@@ -54,6 +54,7 @@ def main():
             finally: c.close()
         db("INSERT INTO apps (id, name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at) VALUES (1, 'vtodo', ?, 1000000, 100000000, ?, '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')",
            (hashlib.sha256(KEY.encode()).hexdigest(), json.dumps(["image/png"])))
+        db("INSERT OR IGNORE INTO move_guard (id, opened_at) VALUES (1, '2026-01-01T00:00:00.000000Z')")
         s3 = S3Client(f"http://127.0.0.1:{w.port}/cdn-cgi/local/r2/s3", "vupload-r2")
         def seed_stale():
             r = w.request("POST", "/v1/uploads", body={"owner": "o:1", "filename": "p.png", "content_type": "image/png", "size": len(PNG)}, headers=AUTH)

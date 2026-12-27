@@ -146,6 +146,7 @@ def main():
                       (i, name, hashlib.sha256(key.encode()).hexdigest(), 1000, 1000 if name == "vtodo" else 5000, json.dumps(types), "2026-01-01T00:00:00.000000Z", "2026-01-01T00:00:00.000000Z"))
         c.execute("DELETE FROM sqlite_sequence WHERE name = 'apps'")
         c.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('apps', 2)")
+        c.execute("INSERT OR IGNORE INTO move_guard (id, opened_at) VALUES (1, '2026-01-01T00:00:00.000000Z')")
         c.commit(); c.close()
         src = S3Client(s3.endpoint, "crowdersoup-vupload")
         dst = S3Client(f"http://127.0.0.1:{worker.port}/cdn-cgi/local/r2/s3", "vupload-r2")

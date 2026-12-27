@@ -22,8 +22,10 @@ stand-in only.
   every object key in both directions by size, content type and sha256. Anything extra, missing or
   different prints the difference and exits non-zero (cutover stops).
 - `load.mjs`, `copy.mjs` and `verify.mjs` all read D1 (`--d1-id`/`VUPLOAD_D1_ID` or
-  `--sqlite`/`VUPLOAD_D1_SQLITE`) and refuse once the new Worker has served an app request: the
-  Worker writes D1 `move_guard` on its first `/v1/` request, and there is no force option.
+  `--sqlite`/`VUPLOAD_D1_SQLITE`) and refuse once opened. `open.mjs` is the only way to open: it runs
+  `verify.mjs` itself and writes the D1 `move_guard` row only when verification passes. The app
+  answers 503 with `Retry-After` on `/v1/` and the sweep does nothing until opened; there is no
+  force option.
 - `worker/admin/apps.mjs` replaces `vupload apps list|create|update|rotate-key` from the laptop:
   `VUPLOAD_D1_ID=... node worker/admin/apps.mjs apps list` (via `cf d1 query` and your `cf auth
   login`), or `--sqlite FILE` locally. Same flags/checks/output; new keys are printed once on stdout
@@ -111,8 +113,8 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
    - `SPACES_* R2_* node worker/move/copy.mjs --d1-id "$VUPLOAD_D1_ID"`
    The loader and copier are repeatable; an interrupted copy/load is finished by rerunning it.
    Uploads/sweeps/deletes during this pass may make this snapshot stale; pass 2 fixes that.
-   Do not pass `--prune` while the old app is live. Do not send any app request to the new Worker
-   yet: the first `/v1/` request records `move_guard` and makes the move/load tools refuse.
+   Do not pass `--prune` while the old app is live. The new Worker is closed (503 on `/v1/`, sweep
+   does nothing) and keeps refusing move/load tools until the explicit open in step 5.
 3. **Freeze the old service:** stop the old Go vUpload container (or remove its route/service so it
    cannot change rows or objects). Apps may show a short upload/download error during the cutover
    window.
@@ -125,11 +127,14 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
    `last_value/is_called`, and every object key in both directions by size, content type and sha256.
    If anything is missing/extra/different, stop here: fix/rerun the passes while the old service is
    frozen and old data is intact. Do not proceed on a failed verification.
-5. **Switch apps:** point vTodo/vHub's `VUPLOAD` service binding at the new Worker and deploy them
-   (existing `VUPLOAD_APP_KEY` values unchanged; vTodo browser uploads continue from the same
-   origins). Check `/healthz`, one upload/complete/download/delete, owner usage/delete, and a
-   scheduled sweep in the new Worker. Only now can new writes begin, and the first `/v1/` request
-   makes the move/load tools refuse to run again.
+5. **Open explicitly, then switch apps:** only after step 4 verification passes, run
+   `DATABASE_URL=... SPACES_* R2_* node worker/move/open.mjs --d1-id "$VUPLOAD_D1_ID"` (it reruns
+   `verify.mjs` itself and writes the open marker only on success; if verification fails the Worker
+   stays 503 and the sweep still does nothing). Then point vTodo/vHub's `VUPLOAD` service binding at
+   the new Worker and deploy them (existing `VUPLOAD_APP_KEY` values unchanged; vTodo browser
+   uploads continue from the same origins). Check `/healthz`, one upload/complete/download/delete,
+   owner usage/delete, and a scheduled sweep in the new Worker. Only now can new writes begin, and
+   load/copy/verify refuse to run again.
 6. **After cutover:** keep old Postgres/Spaces read-only for the rollback window; revoke temporary
    migration credentials; run the Cloudflare probe below on the test deployment before trusting
    production behavior. Because new writes begin in step 5, `verify.mjs` is a point-in-time check
