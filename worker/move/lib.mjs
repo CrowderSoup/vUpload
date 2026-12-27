@@ -1,0 +1,279 @@
+// Shared helpers for vUpload's move tools (export/load/copy/verify).
+// No production credentials are read or written here; configuration is environment only.
+import { spawnSync } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
+
+export function die(msg) {
+	console.error("move: " + msg);
+	process.exit(1);
+}
+
+export function sqlQuote(v) {
+	if (v === null || v === undefined) return "NULL";
+	if (typeof v === "number") {
+		if (!Number.isFinite(v)) die("cannot write a non-finite number to SQL");
+		return String(v);
+	}
+	if (typeof v === "boolean") return v ? "1" : "0";
+	return "'" + String(v).replaceAll("'", "''") + "'";
+}
+
+export function readArgs(argv = process.argv.slice(2)) {
+	const positional = [];
+	const flags = {};
+	for (let i = 0; i < argv.length; i++) {
+		const a = argv[i];
+		if (a.startsWith("--")) {
+			const eq = a.indexOf("=");
+			if (eq >= 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
+			else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) flags[a.slice(2)] = argv[++i];
+			else flags[a.slice(2)] = true;
+		} else positional.push(a);
+	}
+	return { positional, flags };
+}
+
+export function psql(sql) {
+	const url = process.env.DATABASE_URL;
+	if (!url) die("DATABASE_URL is not set");
+	const r = spawnSync("psql", [url, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+		encoding: "utf8",
+		maxBuffer: 512 * 1024 * 1024,
+	});
+	if (r.error) die("psql failed: " + r.error.message);
+	if (r.status !== 0) die("psql failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status}`));
+	return (r.stdout || "").trim();
+}
+
+export function psqlJson(sql) {
+	const out = psql(sql);
+	return out ? JSON.parse(out) : null;
+}
+
+const ts = (c) => `to_char(${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+
+export function exportSql() {
+	return `SELECT json_build_object(
+  'version', 1,
+  'apps', COALESCE((SELECT json_agg(json_build_object(
+    'id', a.id, 'name', a.name, 'key_hash', encode(a.key_hash, 'hex'),
+    'max_file_bytes', a.max_file_bytes, 'max_owner_bytes', a.max_owner_bytes,
+    'allowed_types', to_json(a.allowed_types),
+    'created_at', ${ts("a.created_at")}, 'key_rotated_at', ${ts("a.key_rotated_at")}
+  ) ORDER BY a.id) FROM apps a), '[]'::json),
+  'files', COALESCE((SELECT json_agg(json_build_object(
+    'id', f.id::text, 'app_id', f.app_id, 'app_name', a.name, 'owner', f.owner,
+    'filename', f.filename, 'content_type', f.content_type, 'size', f.size, 'status', f.status,
+    'created_at', ${ts("f.created_at")},
+    'completed_at', CASE WHEN f.completed_at IS NULL THEN NULL ELSE ${ts("f.completed_at")} END
+  ) ORDER BY f.created_at, f.id) FROM files f JOIN apps a ON a.id = f.app_id), '[]'::json),
+  'sequence', (SELECT json_build_object('name', 'apps_id_seq', 'last_value', last_value, 'is_called', is_called) FROM apps_id_seq)
+)`;
+}
+
+export function readExport() {
+	return psqlJson(exportSql());
+}
+
+export function batchInsertSql(table, columns, rows) {
+	const select = columns.map((_, i) => `json_extract(value, '$[${i}]')`).join(", ");
+	return `INSERT INTO ${table} (${columns.join(", ")}) SELECT ${select} FROM json_each(${sqlQuote(JSON.stringify(rows))})`;
+}
+
+export function batches(items, size) {
+	const out = [];
+	for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+	return out;
+}
+
+export function openD1(flags) {
+	const sqlite = flags.sqlite || process.env.VUPLOAD_D1_SQLITE;
+	const d1Id = flags["d1-id"] || process.env.VUPLOAD_D1_ID;
+	if (sqlite) {
+		return import("node:sqlite").then(({ DatabaseSync }) => {
+			const db = new DatabaseSync(sqlite, { timeout: 10000 });
+			return {
+				kind: "local",
+				query(sql) { return db.prepare(sql).all(); },
+				exec(sql) { db.exec(sql); },
+				transaction(fn) {
+					db.exec("BEGIN IMMEDIATE");
+					try {
+						const value = fn();
+						db.exec("COMMIT");
+						return value;
+					} catch (e) {
+						try { db.exec("ROLLBACK"); } catch {}
+						throw e;
+					}
+				},
+				close() { db.close(); },
+			};
+		});
+	}
+	if (d1Id) {
+		const run = (sql) => {
+			const r = spawnSync("npx", ["--no-install", "cf", "d1", "query", d1Id, "--sql", sql], {
+				encoding: "utf8",
+				maxBuffer: 512 * 1024 * 1024,
+			});
+			if (r.error) die("cf d1 query failed: " + r.error.message);
+			if (r.status !== 0) die("cf d1 query failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status}`));
+			const raw = r.stdout || "";
+			const start = raw.search(/[[{]/);
+			if (start < 0) return [];
+			const out = JSON.parse(raw.slice(start));
+			const first = Array.isArray(out) ? out[0] : (out.result?.[0] ?? out);
+			return first?.results ?? [];
+		};
+		return Promise.resolve({
+			kind: "remote",
+			query: run,
+			exec(sql) { run(sql); },
+			transaction(fn) { return fn(); },
+			close() {},
+		});
+	}
+	die("set VUPLOAD_D1_SQLITE (local D1 sqlite file) or VUPLOAD_D1_ID (remote D1 id)");
+}
+
+export function sha256Hex(data) {
+	return createHash("sha256").update(data).digest("hex");
+}
+
+const awsEnc = (v) => encodeURIComponent(String(v)).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+
+function decodeXml(s) {
+	return s.replaceAll("&amp;", "&").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
+}
+
+export class S3Store {
+	constructor({ endpoint, region, accessKey, secretAccessKey, bucket }) {
+		if (!endpoint || !accessKey || !secretAccessKey || !bucket) {
+			die("S3 configuration is incomplete (endpoint, access key, secret key, bucket are required)");
+		}
+		const u = new URL(endpoint);
+		this.origin = u.origin;
+		this.basePath = u.pathname.replace(/\/+$/, "");
+		this.host = u.host;
+		this.region = region || "auto";
+		this.accessKey = accessKey;
+		this.secretKey = secretAccessKey;
+		this.bucket = bucket;
+	}
+	pathFor(key) {
+		const base = `${this.basePath}/${awsEnc(this.bucket)}`;
+		return key === null || key === undefined ? base : `${base}/${String(key).split("/").map(awsEnc).join("/")}`;
+	}
+	async request(method, key, { query = {}, body = Buffer.alloc(0), contentType = null } = {}) {
+		const path = this.pathFor(key);
+		const now = new Date();
+		const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+		const date = amzDate.slice(0, 8);
+		const payloadHash = sha256Hex(body);
+		const headers = { host: this.host, "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate };
+		if (contentType) headers["content-type"] = contentType;
+		const names = Object.keys(headers).sort();
+		const canonicalHeaders = names.map((n) => `${n}:${String(headers[n]).trim().replace(/ +/g, " ")}\n`).join("");
+		const pairs = Object.entries(query)
+			.filter(([, v]) => v !== undefined && v !== null)
+			.map(([k, v]) => [awsEnc(k), awsEnc(v)])
+			.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+		const canonicalQuery = pairs.map(([k, v]) => `${k}=${v}`).join("&");
+		const signed = names.join(";");
+		const canonicalRequest = [method, path, canonicalQuery, canonicalHeaders, signed, payloadHash].join("\n");
+		const scope = `${date}/${this.region}/s3/aws4_request`;
+		const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonicalRequest)].join("\n");
+		let k = createHmac("sha256", "AWS4" + this.secretKey).update(date).digest();
+		for (const part of [this.region, "s3", "aws4_request"]) k = createHmac("sha256", k).update(part).digest();
+		const signature = createHmac("sha256", k).update(stringToSign).digest("hex");
+		headers.authorization = `AWS4-HMAC-SHA256 Credential=${this.accessKey}/${scope}, SignedHeaders=${signed}, Signature=${signature}`;
+		const url = this.origin + path + (canonicalQuery ? "?" + canonicalQuery : "");
+		const res = await fetch(url, {
+			method,
+			headers,
+			body: method === "GET" || method === "HEAD" ? undefined : body,
+		});
+		return res;
+	}
+	async list() {
+		const entries = [];
+		let token = null;
+		while (true) {
+			const query = { "list-type": "2" };
+			if (token) query["continuation-token"] = token;
+			const res = await this.request("GET", null, { query });
+			if (!res.ok) throw new Error(`list ${this.bucket} answered ${res.status}: ${(await res.text()).slice(0, 200)}`);
+			const xml = await res.text();
+			for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+				const body = m[1];
+				const pick = (tag) => {
+					const mm = body.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
+					return mm ? decodeXml(mm[1]) : "";
+				};
+				entries.push({
+					key: pick("Key"),
+					size: Number(pick("Size")),
+					etag: pick("ETag").replace(/^"|"$/g, ""),
+				});
+			}
+			const truncated = /<IsTruncated>true<\/IsTruncated>/.test(xml);
+			if (!truncated) break;
+			const next = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
+			if (!next) throw new Error("truncated listing with no NextContinuationToken");
+			token = decodeXml(next[1]);
+		}
+		return entries;
+	}
+	async head(key) {
+		const res = await this.request("HEAD", key);
+		if (res.status === 404) return null;
+		if (!res.ok) throw new Error(`HEAD ${key} answered ${res.status}`);
+		return {
+			size: Number(res.headers.get("content-length")),
+			contentType: res.headers.get("content-type") || "",
+			etag: (res.headers.get("etag") || "").replace(/^"|"$/g, ""),
+		};
+	}
+	async get(key) {
+		const res = await this.request("GET", key);
+		if (res.status === 404) return null;
+		if (!res.ok) throw new Error(`GET ${key} answered ${res.status}: ${(await res.text()).slice(0, 200)}`);
+		const bytes = Buffer.from(await res.arrayBuffer());
+		return {
+			bytes,
+			size: Number(res.headers.get("content-length") ?? bytes.length),
+			contentType: res.headers.get("content-type") || "",
+			etag: (res.headers.get("etag") || "").replace(/^"|"$/g, ""),
+		};
+	}
+	async put(key, bytes, contentType) {
+		const res = await this.request("PUT", key, { body: bytes, contentType });
+		if (!res.ok) throw new Error(`PUT ${key} answered ${res.status}: ${(await res.text()).slice(0, 200)}`);
+		return { etag: (res.headers.get("etag") || "").replace(/^"|"$/g, "") };
+	}
+	async delete(key) {
+		const res = await this.request("DELETE", key);
+		if (!res.ok && res.status !== 404) throw new Error(`DELETE ${key} answered ${res.status}`);
+	}
+}
+
+export function sourceStore() {
+	return new S3Store({
+		endpoint: process.env.SPACES_ENDPOINT || "https://sfo3.digitaloceanspaces.com",
+		region: process.env.SPACES_REGION || "sfo3",
+		accessKey: process.env.SPACES_ACCESS_KEY_ID,
+		secretAccessKey: process.env.SPACES_SECRET_ACCESS_KEY,
+		bucket: process.env.SPACES_BUCKET || "crowdersoup-vupload",
+	});
+}
+
+export function targetStore() {
+	return new S3Store({
+		endpoint: process.env.R2_ENDPOINT,
+		region: process.env.R2_REGION || "auto",
+		accessKey: process.env.R2_ACCESS_KEY_ID,
+		secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+		bucket: process.env.R2_BUCKET || "crowdersoup-vupload",
+	});
+}

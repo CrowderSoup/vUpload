@@ -66,10 +66,14 @@ function splitSql(sql) {
 	if (buf.trim().length) out.push(buf.trim());
 	return out;
 }
+await db.prepare("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY)").run();
 for (const f of fs.readdirSync(path.join(ROOT, "migrations")).sort()) {
 	if (!f.endsWith(".sql")) continue;
+	const done = await db.prepare("SELECT 1 AS x FROM schema_migrations WHERE name = ?").bind(f).first();
+	if (done) continue;
 	const sql = fs.readFileSync(path.join(ROOT, "migrations", f), "utf8");
 	for (const stmt of splitSql(sql)) await db.prepare(stmt).run();
+	await db.prepare("INSERT INTO schema_migrations (name) VALUES (?)").bind(f).run();
 }
 fs.writeFileSync(path.join(state, "ready"), "1");
 let stopping = false;

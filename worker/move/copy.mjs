@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+// Copy vUpload objects from Spaces (source S3) to R2 (target S3) with the same keys,
+// content types and bytes. Restartable: existing matching objects are skipped. Pass --prune
+// on the short second pass to remove target keys that are no longer in the source.
+// Usage: [SPACES_* R2_*] node worker/move/copy.mjs [--prune]
+import { die, readArgs, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
+
+const { flags } = readArgs();
+const prune = flags.prune === true;
+const pauseMs = Math.max(0, Number(process.env.MOVE_COPY_PAUSE_MS || 0));
+const source = sourceStore();
+const target = targetStore();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const sourceEntries = await source.list();
+const sourceByKey = new Map(sourceEntries.map((e) => [e.key, e]));
+let copied = 0, skipped = 0, pruned = 0;
+for (const entry of sourceEntries) {
+	const src = await source.head(entry.key);
+	if (!src) continue; // deleted from source while copying (old app is still running during the bulk pass)
+	const dst = await target.head(entry.key);
+	if (dst && dst.size === src.size && dst.etag === src.etag && dst.contentType === src.contentType) {
+		skipped++;
+	} else {
+		const obj = await source.get(entry.key);
+		if (!obj) continue;
+		if (obj.size !== src.size) throw new Error(`source ${entry.key} changed size while reading (${src.size} -> ${obj.size}); rerun the pass`);
+		await target.put(entry.key, obj.bytes, obj.contentType);
+		copied++;
+	}
+	if (pauseMs) await sleep(pauseMs);
+}
+if (prune) {
+	const targetEntries = await target.list();
+	for (const t of targetEntries) {
+		if (!sourceByKey.has(t.key)) {
+			await target.delete(t.key);
+			pruned++;
+		}
+	}
+}
+console.log(`Copied ${copied}, skipped ${skipped}, pruned ${pruned}; source objects=${sourceEntries.length}`);
