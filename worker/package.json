@@ -9,7 +9,8 @@
     "test": "node ../../vSuite-blood/common/tools/run.mjs blood test vupload",
     "check": "node ../../vSuite-blood/common/tools/run.mjs artery build --debug && python3 dev/check_vupload.py",
     "vendor": "node ../../vSuite-blood/common/tools/vendor.mjs .",
-    "vendor:check": "node ../../vSuite-blood/common/tools/check-vendor.mjs . --source"
+    "vendor:check": "node ../../vSuite-blood/common/tools/check-vendor.mjs . --source",
+    "apps": "node admin/apps.mjs"
   },
   "artery": {
     "package": "vupload",
