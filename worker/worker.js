@@ -10,11 +10,62 @@ const counters = { r2Read: 0, r2Head: 0, r2DeleteCalls: 0, r2DeleteKeys: 0, d1St
 const gates = new Map();
 const faults = new Map();
 
-function wrapStatement(stmt) {
+function sweepSqlKind(sql) {
+	if (sql.includes("/* sweep-due */")) return "sweep-due";
+	if (sql.includes("/* sweep-claim */")) return "sweep-claim";
+	if (sql.includes("/* sweep-recheck */")) return "sweep-recheck";
+	return "";
+}
+function takeFault(name) {
+	const n = faults.get(name) ?? 0;
+	if (n <= 0) return false;
+	if (n === 1) faults.delete(name); else faults.set(name, n - 1);
+	return true;
+}
+function wrapStatement(stmt, sql = "", rawDB = null) {
+	const kind = sweepSqlKind(sql);
+	async function exec(target, prop, args) {
+		if (kind) {
+			if (takeFault(kind + "-empty")) return { success: true, results: [], meta: {} };
+			if (takeFault(kind + "-error")) throw new Error("forced " + kind + " error");
+			if (takeFault(kind + "-all")) {
+				const res = await target[prop](...args);
+				const all = await rawDB.prepare("SELECT a.name || '/' || f.id AS file_key FROM files f JOIN apps a ON a.id = f.app_id").all();
+				const have = new Set((res.results || []).map((r) => r.file_key));
+				const extra = (all.results || []).filter((r) => !have.has(r.file_key));
+				return { ...res, results: [...(res.results || []), ...extra] };
+			}
+		}
+		return target[prop](...args);
+	}
 	return new Proxy(stmt, {
 		get(target, prop) {
-			if (prop === "bind") return (...args) => wrapStatement(target.bind(...args));
-			if (prop === "run" || prop === "all" || prop === "first" || prop === "raw" || prop === "exec") {
+			if (prop === "bind") return (...args) => wrapStatement(target.bind(...args), sql, rawDB);
+			if (prop === "run" || prop === "all") {
+				return (...args) => { counters.d1Statements += 1; return exec(target, prop, args); };
+			}
+			if (prop === "raw") {
+				return async (...args) => {
+					counters.d1Statements += 1;
+					if (kind) {
+						if (takeFault(kind + "-empty")) return [];
+						if (takeFault(kind + "-error")) throw new Error("forced " + kind + " error");
+						if (takeFault(kind + "-all")) {
+							const res = await target.raw(...args);
+							const header = res[0] || [];
+							const all = await rawDB.prepare("SELECT a.name || '/' || f.id AS file_key FROM files f JOIN apps a ON a.id = f.app_id").raw({ columnNames: true });
+							const ah = all[0] || [];
+							const ai = ah.indexOf("file_key");
+							const hi = header.indexOf("file_key");
+							const have = new Set(res.slice(1).map((r) => r[hi]));
+							const extra = all.slice(1).filter((r) => !have.has(r[ai])).map((r) => header.map((h) => r[ah.indexOf(h)]));
+							return [header, ...res.slice(1), ...extra];
+						}
+					}
+					return target.raw(...args);
+				};
+			}
+			if (prop === "first" || prop === "exec") {
 				return (...args) => { counters.d1Statements += 1; return target[prop](...args); };
 			}
 			const v = Reflect.get(target, prop, target);
@@ -26,7 +77,7 @@ function instrumentEnv(env) {
 	if (!env.DB) return env;
 	const db = new Proxy(env.DB, {
 		get(target, prop) {
-			if (prop === "prepare") return (sql) => wrapStatement(target.prepare(sql));
+			if (prop === "prepare") return (sql) => wrapStatement(target.prepare(sql), sql, target);
 			if (prop === "batch") return (stmts) => { counters.d1Statements += 1; return target.batch(stmts); };
 			const v = Reflect.get(target, prop, target);
 			return typeof v === "function" ? v.bind(target) : v;

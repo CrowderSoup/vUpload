@@ -425,15 +425,53 @@ fn claim_owner_batch(app: App, owner: str, token: str, until: i64, now_us: i64) 
 }
 
 fn claim_sweep_batch(token: str, until: i64, now_us: i64, cutoff: str) -> Vec<str> needs { Db } fails { artery.BindingError } {
-    let rows = Db.query("INSERT OR REPLACE INTO file_locks (file_id, file_key, token, until, mark_pending) SELECT f.id, a.name || '/' || f.id, ?, ?, 0 FROM files f JOIN apps a ON a.id = f.app_id WHERE f.status = 'pending' AND f.created_at < ? AND NOT EXISTS (SELECT 1 FROM file_locks l WHERE l.file_id = f.id AND l.until > ?) ORDER BY f.created_at LIMIT ? RETURNING file_key", [
+    let rows = Db.query("/* sweep-claim */ INSERT OR REPLACE INTO file_locks (file_id, file_key, token, until, mark_pending) SELECT f.id, a.name || '/' || f.id, ?, ?, 0 FROM files f JOIN apps a ON a.id = f.app_id WHERE f.status = 'pending' AND f.created_at < ? AND NOT EXISTS (SELECT 1 FROM file_locks l WHERE l.file_id = f.id AND l.until > ?) ORDER BY f.created_at LIMIT ? RETURNING file_key", [
         vsuite.text(token), vsuite.int(until), vsuite.text(cutoff), vsuite.int(now_us), vsuite.int(DELETE_BATCH),
     ])?
     let keys: Vec<str> = []
     for r in rows {
         let k = r.text("file_key")
-        if k.len() > 0 { keys.push(k) }
+        if k.len() == 0 { continue }
+        keys.push(k)
     }
     keys
+}
+
+fn valid_sweep_prefix(app: str) -> bool {
+    if app.len() < 2 || app.len() > 31 { return false }
+    if app == "exports" || app == "_exports" { return false }
+    let c0 = app.byte(0)
+    if c0 < 'a' || c0 > 'z' { return false }
+    for i in 1..app.len() {
+        let c = app.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+fn valid_sweep_key(key: str) -> bool {
+    let parts: Vec<str> = key.split("/")
+    if parts.len() != 2 { return false }
+    let app = parts[0].clone()
+    if !valid_sweep_prefix(app) { return false }
+    valid_file_id(parts[1].clone()) is .Some(_)
+}
+
+fn recheck_sweep_batch(token: str, now_us: i64, cutoff: str) -> Vec<str> needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("/* sweep-recheck */ SELECT f.id AS id, a.name || '/' || f.id AS file_key, f.status AS status, f.created_at AS created_at FROM file_locks l JOIN files f ON f.id = l.file_id JOIN apps a ON a.id = f.app_id WHERE l.token = ? AND l.until > ? ORDER BY f.id", [
+        vsuite.text(token), vsuite.int(now_us),
+    ])?
+    let out: Vec<str> = []
+    for r in rows {
+        let k = r.text("file_key")
+        let st = r.text("status")
+        let created = r.text("created_at")
+        if st != "pending" || created >= cutoff || !valid_sweep_key(k.clone()) {
+            fail artery.BindingError { binding: "sweep", reason: "sweep recheck found an odd locked row" }
+        }
+        out.push(k)
+    }
+    out
 }
 
 fn delete_locks_by_token(token: str) needs { Db } fails { artery.BindingError } {
@@ -473,14 +511,62 @@ fn delete_owner(req: artery.Request, app: App, raw_owner: str, now: i64) -> arte
 }
 
 fn sweep(now: i64) -> i64 needs { Db, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    // Never before the load is finalized/opened: no marker row means do nothing.
+    let first = Db.query("/* sweep-due */ SELECT (SELECT COUNT(*) FROM move_guard WHERE id = 1) AS opened, (SELECT COUNT(*) FROM files WHERE status = 'pending' AND created_at < ?) AS due", [vsuite.text(iso_us_fixed(now - PENDING_TTL_US))])?
+    if first.len() != 1 {
+        fail artery.BindingError { binding: "sweep", reason: "sweep due answer is missing or odd" }
+    }
+    let opened = first[0].int("opened")
+    let due = first[0].int("due")
+    if opened <= 0 { return 0 }
+    if due < 0 {
+        fail artery.BindingError { binding: "sweep", reason: "sweep due count is negative" }
+    }
+    if due == 0 { return 0 }
     let token = vsuite.new_id()?
     let until = now + LOCK_LEASE_US
     let deleted: i64 = 0
+    let planned: i64 = 0
     let cutoff = iso_us_fixed(now - PENDING_TTL_US)
-    while true {
+    while planned < due {
         let keys = claim_sweep_batch(token.clone(), until, now, cutoff.clone())?
         if keys.len() == 0 { break }
+        let n_batch = keys.len().to_i64()
+        // A read anomaly must not turn into mass deletion: compare with due and check every key/prefix.
+        if planned + n_batch > due {
+            let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+            fail artery.BindingError { binding: "sweep", reason: "sweep would delete ${n_batch} objects but only ${due} are due; refusing" }
+        }
+        let mut_bad: bool = false
+        for k in keys.clone() {
+            if !valid_sweep_key(k) { mut_bad = true }
+        }
+        if mut_bad {
+            let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+            fail artery.BindingError { binding: "sweep", reason: "sweep claimed a key outside the listed app prefixes" }
+        }
         pause_point("sweep.locked")
+        // Ask again right before deleting: every claimed key must still be a locked, pending, expired row.
+        let checked_res: Result<Vec<str>, artery.BindingError> = try {
+            .Ok(recheck_sweep_batch(token.clone(), now, cutoff.clone())?)
+        } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
+        let checked: Vec<str> = match checked_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+                fail e
+            }
+        };
+        if checked.len() != keys.len() {
+            let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+            fail artery.BindingError { binding: "sweep", reason: "sweep recheck returned ${checked.len()} rows for ${keys.len()} claimed keys; refusing" }
+        }
+        for k in keys.clone() {
+            if !checked.contains(k) {
+                let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+                fail artery.BindingError { binding: "sweep", reason: "sweep recheck no longer matches the claimed keys; refusing" }
+            }
+        }
         let result: Result<i64, artery.BindingError> = try {
             r2_delete_many(keys)?
             pause_point("sweep.after_object")
@@ -488,7 +574,7 @@ fn sweep(now: i64) -> i64 needs { Db, artery.Crypto, artery.Fetch, artery.Vars }
             .Ok(del.len().to_i64())
         } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
         match result {
-            .Ok(n) => { deleted += n }
+            .Ok(n) => { deleted += n; planned += n_batch }
             .Err(e) => {
                 let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
                 fail e
