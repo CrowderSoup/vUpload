@@ -1,0 +1,245 @@
+/// Shared vUpload helpers: responses, JSON, time, apps, files and key hashing.
+namespace vupload
+
+pub const UPLOAD_TTL: i64 = 900
+pub const DOWNLOAD_TTL: i64 = 300
+pub const PENDING_TTL: i64 = 24 * 3600
+pub const MAX_JSON: u64 = 16384
+
+pub struct App {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub max_file_bytes: i64 = 0
+    pub max_owner_bytes: i64 = 0
+    pub allowed_types: Vec<str> = []
+}
+
+pub struct FileRow {
+    pub id: str = ""
+    pub app_id: i64 = 0
+    pub app_name: str = ""
+    pub owner: str = ""
+    pub filename: str = ""
+    pub content_type: str = ""
+    pub size: i64 = 0
+    pub status: str = ""
+    pub created_at: str = ""
+    pub completed_at: str = ""
+}
+
+pub fn json_response(status: u16, body: str) -> artery.Response {
+    let res = artery.Response.text(status, "${body}\n")
+    res.headers.set("content-type", "application/json")
+    res.headers.set("cache-control", "no-store")
+    res
+}
+
+pub fn err_response(status: u16, code: str, message: str) -> artery.Response {
+    let o = vsuite.Obj.new()
+    let e = vsuite.Obj.new()
+    e.text("code", code)
+    e.text("message", message)
+    o.raw("error", e.done())
+    json_response(status, o.done())
+}
+
+pub fn no_content() -> artery.Response {
+    artery.Response { status: 204, headers: artery.Headers.new(), body: std.bytes.Bytes.new() }
+}
+
+fn iso_pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// UTC RFC3339 seconds: 2026-12-26T21:04:05Z
+pub fn iso_z(at: i64) -> str {
+    let day = floor_div(at, 86400)
+    let sod: i64 = at - day * 86400
+    let d = std.time.civil_from_days(day)
+    "${std.time.format_date(d)}T${iso_pad2(sod / 3600)}:${iso_pad2((sod % 3600) / 60)}:${iso_pad2(sod % 60)}Z"
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { return q - 1 }
+    q
+}
+
+fn mk_date_opt(y: i64, mo: i64, da: i64) -> Option<std.time.Date> {
+    try { .Some(std.time.date(y.to_i32(), std.time.Month(mo.to_u8()), std.time.Day(da.to_u8()))?) } catch { std.Malformed { .. } => .None }
+}
+
+fn parse_iso_seconds(s: str) -> i64 {
+    // Parses YYYY-MM-DDTHH:MM:SSZ as UTC.
+    if s.len() < 20 { return 0 }
+    let y: i64 = (try std.num.parse_i64(s[0..4].clone())).ok() ?? 1970
+    let mo: i64 = (try std.num.parse_i64(s[5..7].clone())).ok() ?? 1
+    let da: i64 = (try std.num.parse_i64(s[8..10].clone())).ok() ?? 1
+    let h: i64 = (try std.num.parse_i64(s[11..13].clone())).ok() ?? 0
+    let mi: i64 = (try std.num.parse_i64(s[14..16].clone())).ok() ?? 0
+    let se: i64 = (try std.num.parse_i64(s[17..19].clone())).ok() ?? 0
+    let .Some(d) = mk_date_opt(y, mo, da) else { return 0 }
+    std.time.days_from_civil(d) * 86400 + h * 3600 + mi * 60 + se
+}
+
+pub fn sha256_hex_str(s: str) -> str needs { artery.Crypto } fails { artery.BindingError } {
+    vsuite.sha256_hex(std.bytes.of_str(s))?
+}
+
+pub fn app_from_row(r: artery.Row) -> App {
+    let types: Vec<str> = []
+    let txt = r.text("allowed_types")
+    if vsuite.parsed(txt) is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { types.push(value.clone()) }
+        }
+    }
+    App {
+        id: r.int("id"), name: r.text("name"), max_file_bytes: r.int("max_file_bytes"),
+        max_owner_bytes: r.int("max_owner_bytes"), allowed_types: types,
+    }
+}
+
+pub fn app_allows(app: App, ctype: str) -> bool {
+    for t in app.allowed_types { if t == ctype { return true } }
+    false
+}
+
+pub fn app_by_id(id: i64) -> Option<App> needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("SELECT id, name, max_file_bytes, max_owner_bytes, allowed_types FROM apps WHERE id = ?", [vsuite.int(id)])?
+    if rows.len() == 1 { .Some(app_from_row(rows[0].clone())) } else { .None }
+}
+
+pub fn app_by_key(key: str) -> Option<App> needs { Db, artery.Crypto } fails { artery.BindingError } {
+    let h = sha256_hex_str(key)?
+    let rows = Db.query("SELECT id, name, max_file_bytes, max_owner_bytes, allowed_types FROM apps WHERE key_hash = ?", [vsuite.text(h)])?
+    if rows.len() == 1 { .Some(app_from_row(rows[0].clone())) } else { .None }
+}
+
+pub fn file_from_row(r: artery.Row) -> FileRow {
+    let completed: str = if r.is_null("completed_at") { "" } else { r.text("completed_at") }
+    FileRow {
+        id: r.text("id"), app_id: r.int("app_id"), app_name: r.text("app_name"),
+        owner: r.text("owner"), filename: r.text("filename"), content_type: r.text("content_type"),
+        size: r.int("size"), status: r.text("status"), created_at: r.text("created_at"), completed_at: completed,
+    }
+}
+
+pub const FILE_COLS: str = "f.id, f.app_id, a.name AS app_name, f.owner, f.filename, f.content_type, f.size, f.status, f.created_at, f.completed_at"
+
+pub fn file_json(f: FileRow) -> str {
+    let o = vsuite.Obj.new()
+    o.text("id", f.id.clone())
+    o.text("owner", f.owner.clone())
+    o.text("filename", f.filename.clone())
+    o.text("content_type", f.content_type.clone())
+    o.int("size", f.size)
+    o.text("status", f.status.clone())
+    o.text("created_at", f.created_at.clone())
+    o.maybe("completed_at", f.completed_at.clone())
+    o.done()
+}
+
+pub fn get_file_for_app(app: App, id: str) -> Option<FileRow> needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("SELECT ${FILE_COLS} FROM files f JOIN apps a ON a.id = f.app_id WHERE f.id = ? AND f.app_id = ?", [vsuite.text(id), vsuite.int(app.id)])?
+    if rows.len() == 1 { .Some(file_from_row(rows[0].clone())) } else { .None }
+}
+
+pub fn valid_owner(owner: str) -> bool {
+    if owner.len() < 1 || owner.len() > 200 { return false }
+    for i in 0..owner.len() {
+        let c = owner.byte(i)
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 58u8 || c == 46u8 || c == 95u8 || c == 64u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_control(c: u32) -> bool { c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32) }
+fn is_space(c: u32) -> bool { c == 0x20u32 || c == 0x09u32 || c == 0x0au32 || c == 0x0du32 || c == 0x0bu32 || c == 0x0cu32 || c == 0xa0u32 || c == 0x2028u32 || c == 0x2029u32 || c == 0xfeffu32 }
+
+fn trim_space(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c: u32 in s.chars() { chars.push(c) }
+    let start: u64 = 0
+    let end: u64 = chars.len()
+    while start < end && is_space(chars[start]) { start += 1 }
+    while end > start && is_space(chars[end - 1]) { end -= 1 }
+    let out: str = ""
+    for i in start..end { out.push_scalar(chars[i]) }
+    out
+}
+
+/// Go's cleanFilename: trim, drop controls/U+FFFD/U+2028/U+2029, / and \ -> _, max 255 runes.
+pub fn clean_filename(raw: str) -> str {
+    let first = trim_space(raw)
+    let b: str = ""
+    for c: u32 in first.chars() {
+        if c == 0xfffdu32 || is_control(c) || c == 0x2028u32 || c == 0x2029u32 { continue }
+        if c == 0x2fu32 || c == 0x5cu32 { b.push("_") } else { b.push_scalar(c) }
+    }
+    let out = trim_space(b)
+    let chars: Vec<u32> = []
+    for c: u32 in out.chars() { chars.push(c) }
+    let take: u64 = if chars.len() > 255 { 255 } else { chars.len() }
+    let clipped: str = ""
+    for i in 0..take { clipped.push_scalar(chars[i]) }
+    if clipped == "." || clipped == ".." { return "" }
+    clipped
+}
+
+pub fn normalize_type(t: str) -> str {
+    let semi: u64 = t.find(";") ?? t.len()
+    vsuite.lower(trim_space(t[0..semi].clone()))
+}
+
+pub fn inline_type(t: str) -> bool {
+    t == "image/jpeg" || t == "image/png" || t == "image/webp" || t == "image/gif"
+}
+
+pub fn is_text_type(t: str) -> bool { t.starts_with("text/") }
+
+pub fn known_types() -> Vec<str> {
+    let v: Vec<str> = [
+        "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif",
+        "application/pdf", "text/plain", "text/markdown", "text/csv",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.presentation",
+    ]
+    v
+}
+
+pub fn is_known_type(t: str) -> bool {
+    for x in known_types() { if x == t { return true } }
+    false
+}
+
+/// RFC 6266 content disposition matching internal/api.contentDisposition.
+pub fn content_disposition(kind: str, filename: str) -> str {
+    let ascii: str = ""
+    for c: u32 in filename.chars() {
+        let bad: bool = c < 0x20u32 || c > 0x7eu32 || c == 0x22u32 || c == 0x5cu32 || c == 0x25u32 || c == 0x3bu32
+        if bad { ascii.push("_") } else { ascii.push_scalar(c) }
+    }
+    "${kind}; filename=\"${ascii}\"; filename*=UTF-8''${path_escape(filename)}"
+}
+
+pub fn path_escape(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let unreserved: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+        if unreserved { out.push_byte(c) } else { out.push("%${hex2(c)}") }
+    }
+    out
+}
+
+fn hex2(b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi: u8 = b / 16u8
+    let lo: u8 = b % 16u8
+    "${digits[hi.to_u64()..hi.to_u64() + 1]}${digits[lo.to_u64()..lo.to_u64() + 1]}"
+}

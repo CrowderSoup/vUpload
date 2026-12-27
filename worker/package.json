@@ -1,0 +1,25 @@
+{
+  "name": "vupload",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "postinstall": "node tools/patch.mjs",
+    "build": "node ../../vSuite-blood/common/tools/run.mjs artery build",
+    "test": "node ../../vSuite-blood/common/tools/run.mjs blood test vupload",
+    "check": "node ../../vSuite-blood/common/tools/run.mjs artery build --debug && python3 dev/check_vupload.py",
+    "vendor": "node ../../vSuite-blood/common/tools/vendor.mjs .",
+    "vendor:check": "node ../../vSuite-blood/common/tools/check-vendor.mjs . --source"
+  },
+  "artery": {
+    "package": "vupload",
+    "app": "vupload.Site",
+    "layer": "vupload.Site.Live"
+  },
+  "devDependencies": {
+    "artery-workers": "0.3.0",
+    "cf": "^1.3.0",
+    "miniflare": "5.20261217.1",
+    "wrangler": "4.177.0"
+  }
+}
