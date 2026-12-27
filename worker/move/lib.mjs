@@ -266,6 +266,10 @@ export class S3Store {
 			die("S3 configuration is incomplete (endpoint, access key, secret key, bucket are required)");
 		}
 		const u = new URL(endpoint);
+		if (u.protocol !== "https:" && u.protocol !== "http:") die("S3 endpoint must be https:// (or http:// only for localhost/127.0.0.1)");
+		if (u.protocol === "http:" && !["127.0.0.1", "localhost", "::1"].includes(u.hostname)) {
+			die("refusing plain http:// S3 endpoint for a remote host; use https://");
+		}
 		this.origin = u.origin;
 		this.basePath = u.pathname.replace(/\/+$/, "");
 		this.host = u.host;
