@@ -6,6 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { parseCfD1Output } from "../move/lib.mjs";
 
 const KNOWN = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif", "application/pdf",
 	"text/plain", "text/markdown", "text/csv",
@@ -53,12 +54,11 @@ async function connect(sqlite) {
 		const r = spawnSync("npx", ["--no-install", "cf", "d1", "query", id, "--sql", sql], { encoding: "utf8", maxBuffer: 1 << 28 });
 		if (r.error) fail("cf d1 query failed: " + r.error.message);
 		if (r.status !== 0) fail((r.stderr || r.stdout || "").trim() || `cf d1 query exited ${r.status}`);
-		const raw = r.stdout || "";
-		const start = raw.search(/[[{]/);
-		if (start < 0) return [];
-		const out = JSON.parse(raw.slice(start));
-		const first = Array.isArray(out) ? out[0] : (out.result?.[0] ?? out);
-		return first?.results ?? [];
+		try {
+			return parseCfD1Output(r.stdout);
+		} catch (e) {
+			fail("cf d1 query failed: " + (e?.message ?? e));
+		}
 	};
 	return { query: run, exec(sql) { run(sql); } };
 }

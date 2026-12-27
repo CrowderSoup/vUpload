@@ -86,6 +86,39 @@ export function batches(items, size) {
 	return out;
 }
 
+// cf 1.4 prints a structured API result as a top-level JSON array of query result items
+// ({success:true, results:[...], meta:{...}}). Anything else is refused, never treated as no rows.
+export function parseCfD1Output(raw) {
+	if (typeof raw !== "string" || raw.trim() === "") {
+		throw new Error("cf d1 query returned no output (refusing to treat it as no rows)");
+	}
+	let out;
+	try {
+		out = JSON.parse(raw);
+	} catch (e) {
+		throw new Error("cf d1 query output is not one JSON document: " + (e?.message ?? e));
+	}
+	if (!Array.isArray(out) || out.length !== 1) {
+		throw new Error("cf d1 query output has an unexpected shape (expected one result item)");
+	}
+	const item = out[0];
+	if (!item || typeof item !== "object" || Array.isArray(item)) {
+		throw new Error("cf d1 query output result item is not an object");
+	}
+	if (item.success !== true) {
+		throw new Error("cf d1 query result was not successful");
+	}
+	if (!Array.isArray(item.results)) {
+		throw new Error("cf d1 query output has no results array");
+	}
+	for (const row of item.results) {
+		if (!row || typeof row !== "object" || Array.isArray(row)) {
+			throw new Error("cf d1 query output row is not an object");
+		}
+	}
+	return item.results;
+}
+
 export function openD1(flags) {
 	const sqlite = flags.sqlite || process.env.VUPLOAD_D1_SQLITE;
 	const d1Id = flags["d1-id"] || process.env.VUPLOAD_D1_ID;
@@ -117,14 +150,9 @@ export function openD1(flags) {
 				encoding: "utf8",
 				maxBuffer: 512 * 1024 * 1024,
 			});
-			if (r.error) die("cf d1 query failed: " + r.error.message);
-			if (r.status !== 0) die("cf d1 query failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status}`));
-			const raw = r.stdout || "";
-			const start = raw.search(/[[{]/);
-			if (start < 0) return [];
-			const out = JSON.parse(raw.slice(start));
-			const first = Array.isArray(out) ? out[0] : (out.result?.[0] ?? out);
-			return first?.results ?? [];
+			if (r.error) throw new Error("cf d1 query failed: " + r.error.message);
+			if (r.status !== 0) throw new Error("cf d1 query failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status ?? r.signal}`));
+			return parseCfD1Output(r.stdout);
 		};
 		return Promise.resolve({
 			kind: "remote",
