@@ -5,19 +5,10 @@
 // Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/verify.mjs --sqlite FILE | --d1-id ID
 // A ready file whose object the old server already misses is a known old fault only when its id
 // is confirmed with --confirm-old-missing ID (may repeat or be comma-separated).
-import { die, openD1, readArgs, readExport, refuseIfOpened, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
+import { confirmedOldMissing, die, openD1, readArgs, readExport, refuseIfOpened, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
 
 const { flags } = readArgs();
-const confirmedOldMissing = new Set();
-{
-	const raw = process.argv.slice(2);
-	for (let i = 0; i < raw.length; i++) {
-		let val = null;
-		if (raw[i] === "--confirm-old-missing") val = raw[++i];
-		else if (raw[i].startsWith("--confirm-old-missing=")) val = raw[i].slice("--confirm-old-missing=".length);
-		if (val !== null && val !== undefined) for (const id of String(val).split(",")) if (id.trim()) confirmedOldMissing.add(id.trim());
-	}
-}
+const oldMissing = confirmedOldMissing();
 const pg = readExport();
 const d1 = await openD1(flags);
 refuseIfOpened(d1);
@@ -67,7 +58,7 @@ try {
 		const key = `${name}/${f.id}`;
 		const srcHas = srcList.has(key), dstHas = dstList.has(key);
 		if (!srcHas) {
-			if (confirmedOldMissing.has(f.id)) {
+			if (oldMissing.has(f.id)) {
 				confirmedFaults.push({ id: f.id, key });
 				if (dstHas) allowedTargetOnly.add(key);
 			} else {

@@ -2,13 +2,15 @@
 // The way back after opening: bring files added or deleted since opening to the old Postgres
 // and Spaces. Dry run by default; --apply copies new objects first, then changes old Postgres rows.
 // Never deletes or overwrites an old Spaces object. Verifies rows and objects afterwards.
-// Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/back.mjs --sqlite FILE | --d1-id ID [--dry-run]
-import { die, openD1, psql, readArgs, readExport, requireClosed, sha256Hex, sourceStore, targetStore, sqlQuote } from "./lib.mjs";
+// Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/back.mjs --sqlite FILE | --d1-id ID [--dry-run | --apply]
+// Give the same --confirm-old-missing ids as open.mjs got: files the old server had lost before the move.
+import { confirmedOldMissing, die, openD1, psql, readArgs, readExport, requireClosed, sha256Hex, sourceStore, targetStore, sqlQuote } from "./lib.mjs";
 
 const { positional, flags } = readArgs();
 if (positional.length) die("usage: back.mjs --sqlite FILE | --d1-id ID [--dry-run | --apply]");
 if (flags.apply && flags["dry-run"]) die("use --apply or --dry-run, not both");
 const apply = flags.apply === true;
+const oldMissing = confirmedOldMissing();
 const d1 = await openD1(flags);
 requireClosed(d1);
 const oldStore = sourceStore();
@@ -98,7 +100,11 @@ async function plan() {
 		const name = appName.get(f.app_id);
 		const key = `${name}/${f.id}`;
 		const inNew = Boolean(refs[key]), inOld = oldKeys.has(key);
-		if (f.status === "ready" && !inNew) die(`ready file ${f.id} has no object ${key} in R2; refusing to go back`);
+		if (f.status === "ready" && !inNew) {
+			// Only a file that neither side has, and that a person confirmed by id.
+			if (inOld || !oldMissing.has(f.id)) die(`ready file ${f.id} has no object ${key} in R2; refusing to go back${inOld ? "" : ` (if the old server had lost it before the move: --confirm-old-missing ${f.id})`}`);
+			console.log(`KNOWN OLD FAULT: neither side has object ${key} for ready file ${f.id} (confirmed by id)`);
+		}
 		if (!inNew) continue;
 		const n = await newStore.get(key);
 		if (!n) die(`object ${key} disappeared from R2 while planning`);
@@ -197,7 +203,7 @@ for (const f of cur2.files.values()) {
 	checkedKeys.add(key);
 	const n = await newStore.get(key);
 	if (!n) {
-		if (f.status === "ready") problems.push(`ready file ${f.id} has no object ${key} in R2 during verification`);
+		if (f.status === "ready" && !oldMissing.has(f.id)) problems.push(`ready file ${f.id} has no object ${key} in R2 during verification`);
 		continue;
 	}
 	if (!oldAfter.has(key)) { problems.push(`old Spaces missing object ${key}`); continue; }
@@ -212,7 +218,7 @@ for (const f of cur2.files.values()) {
 	if (f.status !== "ready") continue;
 	const key = `${f.app_name}/${f.id}`;
 	const h = await oldStore.head(key);
-	if (!h) problems.push(`old Spaces missing ready file object ${key}`);
+	if (!h && !oldMissing.has(f.id)) problems.push(`old Spaces missing ready file object ${key}`);
 }
 if (problems.length) {
 	for (const x of problems.slice(0, 30)) console.error("move: " + x);

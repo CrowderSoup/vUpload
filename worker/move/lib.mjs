@@ -33,10 +33,25 @@ export function readArgs(argv = process.argv.slice(2)) {
 	return { positional, flags };
 }
 
+// The file ids given with --confirm-old-missing (repeated or comma-separated): ready files whose object the
+// old server had already lost before the move. verify, open and back take the same ones.
+export function confirmedOldMissing(argv = process.argv.slice(2)) {
+	const ids = new Set();
+	for (let i = 0; i < argv.length; i++) {
+		let val = null;
+		if (argv[i] === "--confirm-old-missing") val = argv[++i];
+		else if (argv[i].startsWith("--confirm-old-missing=")) val = argv[i].slice("--confirm-old-missing=".length);
+		if (val !== null && val !== undefined) for (const id of String(val).split(",")) if (id.trim()) ids.add(id.trim());
+	}
+	return ids;
+}
+
 export function psql(sql) {
 	const url = process.env.DATABASE_URL;
 	if (!url) die("DATABASE_URL is not set");
-	const r = spawnSync("psql", [url, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+	const r = spawnSync("psql", [url, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-f", "-"], {
+		// By stdin: Linux takes at most 128 KB in one argument.
+		input: sql + "\n",
 		encoding: "utf8",
 		maxBuffer: 512 * 1024 * 1024,
 	});

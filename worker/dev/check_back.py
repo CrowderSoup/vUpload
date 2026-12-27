@@ -40,6 +40,9 @@ def main():
         for i in range(4):
             d = png(i + 10)
             old_ids[upload_via_go("workspace:1", f"old-{i}.png", d)] = d
+        # M8: a file the old server says is ready, whose object it has lost.
+        lost_id = upload_via_go("workspace:1", "lost.png", png(9))
+        S3Client(s3.endpoint, "crowdersoup-vupload").delete(f"vtodo/{lost_id}"); confirm = ["--confirm-old-missing", lost_id]
         go.stop(); go = None
 
         state = os.path.join(work, "state")
@@ -58,8 +61,8 @@ def main():
                       R2_ENDPOINT=f"http://127.0.0.1:{w.port}/cdn-cgi/local/r2/s3", R2_REGION="auto",
                       R2_ACCESS_KEY_ID=ACCESS, R2_SECRET_ACCESS_KEY=SECRET, R2_BUCKET="vupload-r2")
         r = node(["move/copy.mjs", "--sqlite", d1], r2_env); assert r.returncode == 0, (r.stdout, r.stderr)
-        r = node(["move/verify.mjs", "--sqlite", d1], r2_env); assert r.returncode == 0, (r.stdout, r.stderr)
-        r = node(["move/open.mjs", "--sqlite", d1], r2_env); assert r.returncode == 0, (r.stdout, r.stderr)
+        r = node(["move/verify.mjs", "--sqlite", d1, *confirm], r2_env); assert r.returncode == 0, (r.stdout, r.stderr)
+        r = node(["move/open.mjs", "--sqlite", d1, *confirm], r2_env); assert r.returncode == 0, (r.stdout, r.stderr)
         ok("move opened after verify", "Opened vUpload" in r.stdout, r.stdout + r.stderr)
 
         # Upload 5 new files through the opened Worker.
@@ -108,6 +111,15 @@ def main():
         finally:
             c.close()
 
+        # M9: so many new rows that their SQL is far over the 128 KB Linux takes in one argument.
+        BULK = 400
+        c = sqlite3.connect(d1, timeout=20)
+        try:
+            app_id = c.execute("SELECT id FROM apps").fetchone()[0]
+            c.executemany("INSERT INTO files (id, app_id, owner, filename, content_type, size, status, created_at) VALUES (?, ?, 'workspace:1', ?, 'image/png', 1, 'pending', '2026-01-01T00:00:00.000000Z')",
+                          [(str(uuid.uuid4()), app_id, f"it's \\ :name {i} " + "x" * 200 + ".png") for i in range(BULK)]); c.commit()
+        finally: c.close()
+
         r = node(["move/close.mjs", "--sqlite", d1], r2_env)
         ok("close command marks the new app closed", r.returncode == 0 and "Closed vUpload" in r.stdout, (r.returncode, r.stdout, r.stderr))
         w.request("POST", "/__internal/test/reset")
@@ -142,27 +154,29 @@ def main():
            and before_old == {f"vtodo/{i}" for i in old_ids}, (len(new_ids), len(before_pg), len(before_r2), len(before_old), late_key in before_r2))
 
         # Dry run first: no writes anywhere.
-        r = node(["move/back.mjs", "--sqlite", d1, "--dry-run"], r2_env)
+        r = node(["move/back.mjs", "--sqlite", d1, "--dry-run"], r2_env, check=False)
+        ok("M8 back names a missing file nobody confirmed", r.returncode != 0 and f"--confirm-old-missing {lost_id}" in r.stderr, (r.returncode, r.stderr[:400]))
+        r = node(["move/back.mjs", "--sqlite", d1, "--dry-run", *confirm], r2_env, check=False)
         ok("back dry run after close plans 6 additions, 2 old row deletions, 6 object copies, no changes",
-           r.returncode == 0 and "add 6 files" in r.stdout and "delete 2 old Postgres rows" in r.stdout and "copy 6 objects" in r.stdout
+           r.returncode == 0 and f"add {6 + BULK} files" in r.stdout and "KNOWN OLD FAULT" in r.stdout and "delete 2 old Postgres rows" in r.stdout and "copy 6 objects" in r.stdout
            and "no changes made" in r.stdout and pg_ids() == before_pg and old_keys() == before_old and r2_keys() == before_r2,
            (r.returncode, r.stdout[:700], r.stderr[:400]))
 
         # Never overwrite an old object: plant different bytes at one new key in old Spaces; dry-run/apply must refuse.
         conflict_key = f"vtodo/{next(iter(new_ids))}"
         old_spaces.put(conflict_key, b"an old object with other bytes", "image/png")
-        r = node(["move/back.mjs", "--sqlite", d1, "--apply"], r2_env, check=False)
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], r2_env, check=False)
         ok("back refuses to overwrite an old Spaces object with different bytes", r.returncode != 0 and "different bytes" in r.stderr
            and old_spaces.get(conflict_key).raw == b"an old object with other bytes" and pg_ids() == before_pg,
            (r.returncode, r.stderr[:400]))
         old_spaces.delete(conflict_key)
         ok("test cleanup restored old Spaces before apply", old_keys() == before_old)
 
-        r = node(["move/back.mjs", "--sqlite", d1, "--apply"], r2_env)
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], r2_env, check=False)
         ok("back apply succeeds and verifies", r.returncode == 0 and "Back applied" in r.stdout and "verified" in r.stdout, (r.returncode, r.stdout, r.stderr))
         after_pg = pg_ids(); after_old = old_keys(); after_r2 = r2_keys(); d1_files = d1_rows()
-        ok("old Postgres files now match new D1 exactly (4 - 2 + 5 + 1 pending = 8)",
-           after_pg == {f["id"] for f in d1_files} and len(after_pg) == 8 and after_r2 == {f"vtodo/{f['id']}" for f in d1_files} | {orphan_key},
+        ok("old Postgres files now match new D1 exactly (4 + 1 lost - 2 + 5 + 1 pending, and the bulk rows)",
+           after_pg == {f["id"] for f in d1_files} and len(after_pg) == 9 + BULK and after_r2 == {f"vtodo/{i}" for i in [*old_ids, *new_ids, late_id] if i not in deleted} | {orphan_key},
            (len(after_pg), len(d1_files), len(after_r2)))
         ok("back followed the database, not an R2 listing: unreferenced R2 object was not copied to old Spaces",
            old_spaces.head(orphan_key).status == 404 and guard_trigger_count() >= 9, (old_spaces.head(orphan_key).status, guard_trigger_count()))
@@ -187,7 +201,7 @@ def main():
            all(old_spaces.get(f"vtodo/{i}").raw == data and old_spaces.get(f"vtodo/{i}").header("content-type") == "image/png"
                for i, data in new_ids.items())
            and old_spaces.get(late_key).raw == late_data and old_spaces.get(late_key).header("content-type") == "image/png")
-        referenced_keys = {f"vtodo/{f['id']}" for f in d1_files}
+        referenced_keys = {f"vtodo/{i}" for i in [*old_ids, *new_ids, late_id] if i not in deleted}
         ok("every database-referenced R2 object exists identically in old Spaces",
            all(old_spaces.get(k).raw == new_r2.get(k).raw for k in referenced_keys))
         r = node(["move/reopen.mjs", "--sqlite", d1], r2_env)
