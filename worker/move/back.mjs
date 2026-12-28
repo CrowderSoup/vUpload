@@ -70,11 +70,13 @@ async function plan() {
 	const pgApps = new Map(pg.apps.map((a) => [a.id, a]));
 	const pgFiles = new Map(pg.files.map((f) => [f.id, f]));
 	const cur = d1State();
-	const appsAdded = [];
+	const appsAdded = [], appsChanged = [];
 	for (const a of cur.apps.values()) {
 		const old = pgApps.get(a.id);
 		if (old) {
-			if (!sameApp(old, a)) die(`app ${a.id} (${a.name}) differs between old Postgres and new D1; back only copies files and added apps, refusing`);
+			// A new key, limit or type since opening goes back too. The name is in every object's key, and no command changes it.
+			if (old.name !== a.name) die(`app ${a.id} is ${old.name} in old Postgres and ${a.name} in new D1; refusing`);
+			if (!sameApp(old, a)) appsChanged.push(a);
 		} else {
 			if ([...pgApps.values()].some((x) => x.name === a.name)) die(`app name ${a.name} already exists in old Postgres with another id; refusing`);
 			appsAdded.push(a);
@@ -117,14 +119,15 @@ async function plan() {
 			objectsToCopy.push({ key, id: f.id, size: n.bytes.length });
 		}
 	}
-	return { pg, pgApps, pgFiles, cur, appsAdded, added, changed, deleted, oldKeys, objectsToCopy, planSignature };
+	return { pg, pgApps, pgFiles, cur, appsAdded, appsChanged, added, changed, deleted, oldKeys, objectsToCopy, planSignature };
 }
 
 const p = await plan();
-const summary = `add ${p.added.length} files, update ${p.changed.length}, delete ${p.deleted.length} old Postgres rows, copy ${p.objectsToCopy.length} objects to Spaces${p.appsAdded.length ? `, add ${p.appsAdded.length} apps` : ""}`;
+const summary = `add ${p.added.length} files, update ${p.changed.length}, delete ${p.deleted.length} old Postgres rows, copy ${p.objectsToCopy.length} objects to Spaces${p.appsAdded.length ? `, add ${p.appsAdded.length} apps` : ""}${p.appsChanged.length ? `, update ${p.appsChanged.length} apps` : ""}`;
 if (!apply) {
 	console.log(`Back dry run: would ${summary}; old Spaces objects are never deleted or overwritten; no changes made.`);
 	for (const a of p.appsAdded) console.log(`PLAN add app ${a.id} ${a.name}`);
+	for (const a of p.appsChanged) console.log(`PLAN update app ${a.id} ${a.name}: ${APP_FIELDS.filter((k) => JSON.stringify(p.pgApps.get(a.id)[k]) !== JSON.stringify(a[k])).join(", ")}`);
 	for (const f of p.added) console.log(`PLAN add file ${f.id} ${f.app_name}/${f.id}`);
 	for (const c of p.changed) console.log(`PLAN update file ${c.cur.id}`);
 	for (const d of p.deleted) console.log(`PLAN delete old Postgres row ${d.id} (old Spaces object kept)`);
@@ -163,6 +166,9 @@ for (const o of p.objectsToCopy) {
 const stmts = [];
 for (const a of p.appsAdded) {
 	stmts.push(`INSERT INTO apps (id, name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at) VALUES (${a.id}, ${sqlQuote(a.name)}, decode(${sqlQuote(a.key_hash)}, 'hex'), ${a.max_file_bytes}, ${a.max_owner_bytes}, ARRAY[${a.allowed_types.map(sqlQuote).join(",")}]::text[], ${sqlQuote(a.created_at)}, ${sqlQuote(a.key_rotated_at)}) ON CONFLICT (id) DO NOTHING`);
+}
+for (const a of p.appsChanged) {
+	stmts.push(`UPDATE apps SET key_hash = decode(${sqlQuote(a.key_hash)}, 'hex'), max_file_bytes = ${a.max_file_bytes}, max_owner_bytes = ${a.max_owner_bytes}, allowed_types = ARRAY[${a.allowed_types.map(sqlQuote).join(",")}]::text[], created_at = ${sqlQuote(a.created_at)}, key_rotated_at = ${sqlQuote(a.key_rotated_at)} WHERE id = ${a.id}`);
 }
 for (const f of p.added) {
 	stmts.push(`INSERT INTO files (id, app_id, owner, filename, content_type, size, status, created_at, completed_at) VALUES (${sqlQuote(f.id)}::uuid, ${f.app_id}, ${sqlQuote(f.owner)}, ${sqlQuote(f.filename)}, ${sqlQuote(f.content_type)}, ${f.size}, ${sqlQuote(f.status)}, ${sqlQuote(f.created_at)}, ${f.completed_at === null ? "NULL" : sqlQuote(f.completed_at)}) ON CONFLICT (id) DO NOTHING`);

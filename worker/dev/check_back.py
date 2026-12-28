@@ -120,6 +120,11 @@ def main():
                           [(str(uuid.uuid4()), app_id, f"it's \\ :name {i} " + "x" * 200 + ".png") for i in range(BULK)]); c.commit()
         finally: c.close()
 
+        # M12: since opening, the key was rotated and a limit and a type changed.
+        r = node(["admin/apps.mjs", "apps", "rotate-key", "vtodo", "--sqlite", d1], r2_env); new_key = r.stdout.strip().splitlines()[-1]
+        node(["admin/apps.mjs", "apps", "update", "vtodo", "--max-file", "20MiB", "--types", "image/png,application/pdf", "--sqlite", d1], r2_env)
+        auth = {"authorization": "Bearer " + new_key}
+
         r = node(["move/close.mjs", "--sqlite", d1], r2_env)
         ok("close command marks the new app closed", r.returncode == 0 and "Closed vUpload" in r.stdout, (r.returncode, r.stdout, r.stderr))
         w.request("POST", "/__internal/test/reset")
@@ -158,7 +163,7 @@ def main():
         ok("M8 back names a missing file nobody confirmed", r.returncode != 0 and f"--confirm-old-missing {lost_id}" in r.stderr, (r.returncode, r.stderr[:400]))
         r = node(["move/back.mjs", "--sqlite", d1, "--dry-run", *confirm], r2_env, check=False)
         ok("back dry run after close plans 6 additions, 2 old row deletions, 6 object copies, no changes",
-           r.returncode == 0 and f"add {6 + BULK} files" in r.stdout and "KNOWN OLD FAULT" in r.stdout and "delete 2 old Postgres rows" in r.stdout and "copy 6 objects" in r.stdout
+           r.returncode == 0 and f"add {6 + BULK} files" in r.stdout and "KNOWN OLD FAULT" in r.stdout and "delete 2 old Postgres rows" in r.stdout and "copy 6 objects" in r.stdout and "PLAN update app 1 vtodo: key_hash, max_file_bytes, allowed_types, key_rotated_at" in r.stdout
            and "no changes made" in r.stdout and pg_ids() == before_pg and old_keys() == before_old and r2_keys() == before_r2,
            (r.returncode, r.stdout[:700], r.stderr[:400]))
 
@@ -214,6 +219,12 @@ def main():
     finally:
         for obj in (go, w, s3):
             try:
+        # Last: the old server sweeps uploads that were never finished as soon as it starts.
+        go = GoServer(binary, db_url, s3.endpoint, "crowdersoup-vupload"); one = f"/v1/files/{next(iter(new_ids))}"
+        by_old, by_new = (go.request("GET", one, headers={"authorization": "Bearer " + k}).status for k in (key, new_key))
+        pdf = go.request("POST", "/v1/uploads", body={"owner": "workspace:1", "filename": "limits-m12.pdf", "content_type": "application/pdf", "size": 15 << 20}, headers=auth).status
+        go.stop(); go = None; pg.psql("DELETE FROM files WHERE filename = 'limits-m12.pdf'")
+        ok("M12 the old server takes the rotated key and the new limits, and not the old key", (by_old, by_new, pdf) == (401, 200, 201), (by_old, by_new, pdf))
                 if obj: obj.stop()
             except Exception: pass
         pg.stop(); shutil.rmtree(work, ignore_errors=True)

@@ -219,13 +219,7 @@ ones again. Nobody has used the new ones, so nothing is lost. After row 6 the wa
    few minutes ahead in `cloudflare.config.ts`, deploy, and take it out again afterwards), switch `vupload` on in the
    backup, and prove one backup: `vSuite-blood/common/backup/README.md`, "Switching an app on". vHub's photos are in this
    bucket, so vHub's own backup counts only together with this one.
-7. **For the two weeks in which going back is possible, don't change apps**: no `apps update`, no `apps rotate-key`.
-   `back.mjs` refuses when an app that the old Postgres has is different on the new side (new apps are fine, they are
-   copied). If a key has leaked and has to be rotated anyway, rotate it, and give the old Postgres the same row at once,
-   with the values `apps` has in D1:
-   `UPDATE apps SET key_hash = decode('<key_hash>', 'hex'), key_rotated_at = '<key_rotated_at>' WHERE id = <id>;`
-   (for a limit or type: that column). Then `back.mjs --dry-run` has to get past the apps after a `close`.
-8. **After cutover:** keep old Postgres/Spaces read-only for the rollback window; revoke temporary
+7. **After cutover:** keep old Postgres/Spaces read-only for the rollback window; revoke temporary
    migration credentials; run the Cloudflare probe below on the test deployment before trusting
    production behavior. Because new writes begin in step 5, `verify.mjs` is a point-in-time check
    from step 4.
@@ -244,7 +238,7 @@ ones again. Nobody has used the new ones, so nothing is lost. After row 6 the wa
   plan (it refuses while the app is still open), then `back.mjs --apply`, both with the same `--confirm-old-missing` ids that `open.mjs` got: a file neither
   side has doesn't stop them then. It copies objects for new
   files from R2 to Spaces first (refusing to overwrite any existing old object with different
-  bytes), brings added/changed file rows and added apps to old Postgres, deletes old Postgres rows
+  bytes), brings added/changed file rows, added apps and changed ones (a rotated key, a limit, a type) to old Postgres, deletes old Postgres rows
   for files deleted since opening (their old Spaces objects are never deleted), and verifies every
   row and R2 object afterwards. An upload whose presigned PUT landed between close and back is in
   D1/R2 as pending and is copied too; a change after planning stops apply before old Postgres rows
