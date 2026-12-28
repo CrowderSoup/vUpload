@@ -1,6 +1,7 @@
 """Nightly vUpload export proof: scheduled export in common/backup/FORMAT.md, a consistent
-snapshot while writes happen, bounded pieces, check_export.py validation, restore into an empty
-database, failed export leaves the previous latest untouched, and own retention (30 days + newest 3)."""
+snapshot while writes happen, bounded pieces, check_export.py validation, failed export leaves the previous
+latest untouched, and own retention (30 days + newest 3). Then an encrypted backup of it, everything else lost,
+and move/restore.py from that backup alone into an empty database and bucket."""
 import hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, uuid
 from datetime import datetime, timezone, timedelta
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
@@ -8,7 +9,7 @@ REPO = os.path.abspath(os.path.join(HERE, "../../.."))
 COMMON = os.path.join(REPO, "vSuite-blood/common/backup")
 sys.path.insert(0, HERE); sys.path.insert(0, COMMON)
 from go_support import Worker, S3Client, d1_sqlite, TMP
-import check_export as common_check
+import check_export as common_check, rehearsal
 
 KEY = "vu_vtodo_export_key"; PNG = b"\x89PNG\r\n\x1a\n" + bytes([1]) * 92
 CRON = "0 3 * * *"; T = 1800000000
@@ -138,33 +139,6 @@ def main():
         ok("export includes apps_id_seq state ahead of MAX(id)", len(seq_rows) == 1 and seq_rows[0] == {"name": "apps_id_seq", "last_value": 5, "is_called": True}, seq_rows)
         ok("snapshot rows are removed after export", rows("SELECT COUNT(*) AS n FROM export_snapshot_rows")[0]["n"] == 0, rows("SELECT COUNT(*) AS n FROM export_snapshot_rows"))
 
-        # Restore the export into an empty DB and compare every row and the sequence.
-        fresh = os.path.join(work, "empty.sqlite")
-        c = sqlite3.connect(fresh)
-        try:
-            for mf in sorted(os.listdir(os.path.join(WORKER, "migrations"))):
-                if mf.endswith(".sql"): c.executescript(open(os.path.join(WORKER, "migrations", mf)).read())
-            c.commit()
-        finally:
-            c.close()
-        rr = subprocess.run(["node", "move/restore.mjs", root, "--sqlite", fresh], cwd=WORKER, capture_output=True, text=True)
-        ok("restore.mjs loads the export into an empty database and verifies it",
-           rr.returncode == 0 and "Restored and verified" in rr.stdout and "1 apps" in rr.stdout and f"{N} files" in rr.stdout,
-           (rr.returncode, rr.stdout, rr.stderr))
-        c = sqlite3.connect(fresh); c.row_factory = sqlite3.Row
-        got_apps = [dict(r) for r in c.execute("SELECT * FROM apps ORDER BY id")]
-        got_files = {r["id"]: dict(r) for r in c.execute("SELECT * FROM files")}
-        seq_after = c.execute("SELECT seq FROM sqlite_sequence WHERE name='apps'").fetchone()
-        c.execute("INSERT INTO apps (name, key_hash, max_file_bytes, max_owner_bytes, allowed_types, created_at, key_rotated_at) VALUES ('next', ?, 1, 1, '[]', '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')", (hashlib.sha256(b"next").hexdigest(),))
-        next_id = c.execute("SELECT id FROM apps WHERE name='next'").fetchone()[0]
-        c.commit(); c.close()
-        ok("restored database has exactly the exported rows and sequence continues from 5 (next 6)",
-           len(got_apps) == 1 and got_apps[0]["name"] == "vtodo" and set(got_files) == set(pre_rows)
-           and all(all(got_files[fid][k] == pre_rows[fid][k] for k in ("app_id", "owner", "filename", "content_type", "size", "status", "created_at", "completed_at")) for fid in pre_rows)
-           and seq_after is not None and seq_after[0] == 5 and next_id == 6, (got_apps, len(got_files), seq_after and seq_after[0], next_id))
-        rr2 = subprocess.run(["node", "move/restore.mjs", root, "--sqlite", fresh], cwd=WORKER, capture_output=True, text=True)
-        ok("restore refuses a non-empty database", rr2.returncode != 0 and "not empty" in rr2.stderr, (rr2.returncode, rr2.stderr[:200]))
-
         # Retention: keep 30 days plus newest 3 verified runs; delete old runs' pieces and manifest,
         # never latest.json.
         T_RET = T + 60 * 86400
@@ -189,6 +163,14 @@ def main():
             else: old_keys |= ks
         recent_run = "retention-recent"
         keep_keys |= seed_run(recent_run, T_RET - 86400)
+        # For the restore below: 40 files with their bytes, one more whose bytes are lost, and one that is only half uploaded.
+        pre_rows = {r["id"]: r for r in rows("SELECT * FROM files")}
+        ready = [i for i in pre_ids if pre_rows[i]["status"] == "ready"][:41]; gone_id = ready.pop()
+        db("UPDATE files SET status = 'pending', completed_at = NULL WHERE id NOT IN (%s)" % ",".join("?" * 41), (*ready, gone_id))
+        for n, fid in enumerate(ready):
+            kind = "text/plain; charset=utf-8" if n % 3 else "image/png"; data = os.urandom(pre_rows[fid]["size"])
+            db("UPDATE files SET content_type = ? WHERE id = ?", (kind, fid)); assert s3.put(f"vtodo/{fid}", data, kind).status in (200, 201)
+        half_id = next(i for i in pre_ids if i not in ready and i != gone_id); s3.put(f"vtodo/{half_id}", b"half", "image/png"); s3.put("vtodo/nobody-names-this", b"x", "image/png")
         before_list = set(s3.list())
         r = scheduled(T_RET)
         after_list = set(s3.list())
@@ -219,6 +201,32 @@ def main():
            rf2.status == 500 and s3.get("exports/latest.json").raw == latest_before
            and set(s3.list()) == before_keys and rows("SELECT COUNT(*) AS n FROM export_snapshot_rows")[0]["n"] == 0,
            (rf2.status, rf2.body[:300], s3.get("exports/latest.json").raw == latest_before, set(s3.list()) ^ before_keys))
+
+        # --- M14: a backup of that, everything else lost, and back from the backup alone -----------------------------------
+        R = rehearsal.Rehearsal(os.path.join(work, "backup"), "vupload", "vupload-r2"); print("with the real age" if R.real_age else "with a stand-in for age")
+        said = R.backup(base, T_RET + 3600)
+        lost = {t: rows(f"SELECT * FROM {t} ORDER BY id") for t in ("apps", "files")}; seq = rows("SELECT seq FROM sqlite_sequence WHERE name = 'apps'")
+        lost_bytes = {k: (s3.get(k).raw, s3.head(k).header("content-type")) for k in s3.list() if not k.startswith("exports/")}
+        ok("an encrypted backup of the last night", "backup ok" in said and len(lost_bytes) == 42, (said, len(lost_bytes)))
+        w.stop(); shutil.rmtree(work + "/r2"); shutil.rmtree(work + "/d1"); shutil.rmtree(root); shutil.rmtree(R.state)
+        there = os.path.join(work, "new"); script = os.path.join(WORKER, "move/restore.py")
+        Worker(there + "/v3", bucket="vupload-r2").stop()  # it applies the migrations
+        target = f"d1=00000000-0000-4000-8000-000000000001,bucket=vupload-r2,local={there}"; d1 = d1_sqlite(there + "/v3")
+        with rehearsal.s3(WORKER, there + "/v3", "vupload-r2") as endpoint:
+            new = S3Client(endpoint, "vupload-r2"); key = f"vtodo/{gone_id}"
+            db("INSERT INTO move_guard (id, opened_at) VALUES (1, 'x')"); r = R.restore(script, target, endpoint, "--missing-ok", key)
+            ok("restore refuses a database that isn't empty", r.returncode == 1 and "isn't empty: move_guard has 1 rows" in r.stderr and not new.list(), (r.returncode, r.stderr))
+            db("DELETE FROM move_guard"); r = R.restore(script, target, endpoint)
+            ok("and a backup without the bytes of a ready file, by name", r.returncode == 1 and key in r.stderr and half_id not in r.stderr and not new.list() and not rows("SELECT id FROM files"), (r.returncode, r.stdout, r.stderr))
+            t0 = time.time(); r = R.restore(script, target, endpoint, "--missing-ok", key); print(r.stdout + f"({time.time() - t0:.0f} s)")
+            ok("with that one confirmed it restores from the backup alone", r.returncode == 0 and "RESTORED vupload" in r.stdout and "1 confirmed missing, 1 that no row names" in r.stdout and not R.left_behind(), (r.returncode, r.stdout, r.stderr, R.left_behind()))
+            ok("every row is the same", {t: rows(f"SELECT * FROM {t} ORDER BY id") for t in lost} == lost and len(lost["files"]) == N, len(rows("SELECT id FROM files")))
+            ok("the next id is the one after the highest ever given out", rows("SELECT seq FROM sqlite_sequence WHERE name = 'apps'") == seq == [{"seq": 5}], seq)
+            got = {k: (new.get(k).raw, new.head(k).header("content-type")) for k in new.list()}
+            ok("every byte and type of every file is the same, without what no row names", got == {k: v for k, v in lost_bytes.items() if k != "vtodo/nobody-names-this"}, (len(got), [k for k in got if got[k] != lost_bytes.get(k)][:3]))
+        w = Worker(there + "/v3", bucket="vupload-r2")
+        r = w.request("GET", f"/v1/files/{ready[0]}", headers={"authorization": "Bearer " + KEY})
+        ok("the restored vUpload answers, to the same key", r.status == 200 and r.json["filename"] == pre_rows[ready[0]]["filename"], (r.status, r.body[:300]))
     finally:
         w.stop(); shutil.rmtree(work, ignore_errors=True)
     if failed:

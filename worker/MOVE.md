@@ -44,7 +44,7 @@ stand-in only.
 - `reopen.mjs` undoes that close explicitly in one atomic batch: clears `closed_at`, drops exactly
   the `_vupload_closed_*` guard triggers (existing triggers are untouched) and clears short-lived
   `file_locks` left by blocked requests. It is idempotent; initial open is still `open.mjs` with
-  full verification. The guard triggers never appear in exports, `restore.mjs` or the copy back;
+  full verification. The guard triggers never appear in exports, a restore or the copy back;
   `back.mjs` reads only rows and ignores them while they exist. Checked against D1 limits: a batch
   counts as one query; the close batch's ~20 short statements are far below the 100 KB
   per-statement and 30 s batch limits, and local D1 runs the whole batch atomically (a failure
@@ -59,10 +59,9 @@ stand-in only.
   change after planning, apply stops before old Postgres is changed and asks for a rerun. Deleting
   a file removes its DB row before its R2 object, and the sweep removes pending rows before their
   objects, so a refusal after close cannot delete an object still referenced by a row.
-- `restore.mjs` loads a nightly export directory (`exports/latest.json`, manifest and pieces) into
-  an **empty** vUpload D1 database (`--sqlite` or `--d1-id`). It verifies every manifest/piece
-  checksum and row, restores apps/files and `apps_id_seq` from the `sequences` row, and compares
-  every row and the sequence afterwards before reporting success.
+- `restore.py` brings vUpload back from the backup alone into a new, empty D1 and bucket: rows, `apps_id_seq` and files, compared
+  afterwards: `python3 move/restore.py --backup FOLDER --target d1=ID,bucket=NAME --identity KEY`. Form and runbook:
+  `vSuite-blood/common/backup/README.md`, "Restoring an app to Cloudflare". Afterwards set the secrets below again.
 - `cloudflare_probe.mjs` is the short test-deployment-only probe below.
 
 ## Addresses that upload directly from a browser today
@@ -114,8 +113,8 @@ and never touching `exports/latest.json` or the app's `sweep` exports exclusion.
 
 `python3 worker/dev/check_export.py` proves the scheduled export with
 `vSuite-blood/common/backup/check_export.py`, including a write arriving between snapshot and
-pieces, multiple pieces, a failed export leaving the previous latest, retention, and restoring the
-export into an empty database with `move/restore.mjs`.
+pieces, multiple pieces, a failed export leaving the previous latest and retention. Then it makes an encrypted backup, throws
+everything else away, and compares every row, sequence and byte that `move/restore.py` brings back from it.
 
 ## R2 key's minimal rights
 
@@ -156,6 +155,8 @@ Existing app keys in vTodo/vHub secrets (`VUPLOAD_APP_KEY`) stay unchanged: only
 
 ## One window with vTodo and vHub
 
+The whole evening for the three is in `vSuite-blood/WINDOW-1.md`: order, checks, the point of no return, going back.
+
 The new vUpload has no public address: only Workers with a service binding reach it. vTodo and vHub on the
 old server can't, so the moment the old vUpload stops they lose attachments and photos. Therefore
 **vUpload, vTodo and vHub move in one window, and go back together**. There is no moment at which one of them
@@ -184,8 +185,10 @@ ones again. Nobody has used the new ones, so nothing is lost. After row 6 the wa
    R2 is not versioned, so rollback depends on leaving old data in place.
 2. **First bulk pass while the old vUpload is still serving:** set `VUPLOAD_D1_ID` to the new D1
    database id for the commands that read D1, then:
-   - `DATABASE_URL=... node worker/move/export.mjs pass1.json`
-   - `node worker/move/load.mjs pass1.json --d1-id "$VUPLOAD_D1_ID"`
+   - in the shell of `python3 vSuite-blood/common/backup/private.py`, whose folder is always removed (an export has everybody's
+     file names in it, and `export.mjs` refuses a folder that others can open):
+     `DATABASE_URL=... node worker/move/export.mjs "$PRIVATE/pass1.json"`
+   - `node worker/move/load.mjs "$PRIVATE/pass1.json" --d1-id "$VUPLOAD_D1_ID"`
    - `SPACES_* R2_* node worker/move/copy.mjs --d1-id "$VUPLOAD_D1_ID"`
    The loader and copier are repeatable; an interrupted copy/load is finished by rerunning it.
    Uploads/sweeps/deletes during this pass may make this snapshot stale; pass 2 fixes that.
@@ -194,8 +197,8 @@ ones again. Nobody has used the new ones, so nothing is lost. After row 6 the wa
 3. **Freeze the old service**, after old vTodo and old vHub are closed: stop the old Go vUpload container (or remove its route/service so it
    cannot change rows or objects).
 4. **Short second pass after the old service stops:**
-   - `DATABASE_URL=... node worker/move/export.mjs pass2.json`
-   - `node worker/move/load.mjs pass2.json --d1-id "$VUPLOAD_D1_ID"`
+   - `DATABASE_URL=... node worker/move/export.mjs "$PRIVATE/pass2.json"`
+   - `node worker/move/load.mjs "$PRIVATE/pass2.json" --d1-id "$VUPLOAD_D1_ID"`
    - `SPACES_* R2_* node worker/move/copy.mjs --prune --d1-id "$VUPLOAD_D1_ID"`
    - `DATABASE_URL=... SPACES_* R2_* node worker/move/verify.mjs --d1-id "$VUPLOAD_D1_ID"`
    `verify.mjs` must exit 0: every app/file row by content, the apps sequence continuing from
