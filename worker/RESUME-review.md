@@ -17,6 +17,16 @@ Proofs: `dev/check_back.py` (the whole way there and back) passes on 4fb5c65. Wi
 and with only the old `psql` call for M9 (`E2BIG`; this laptop has 16 KB pages, so its limit is 512 KB instead of 128 KB).
 `check_move.py`, `check_open.py`, `check_close.py`, `check_close_lock.py` and `check_safety.py` pass on 2fe7b9a.
 
+## Review 2026-12-28 (small review) and follow-ups
+
+| Finding | State | Where |
+|---|---|---|
+| U1, delete order | fixed, commit f0b8438 | `app/vup_routes.blood`: single delete and owner delete delete the R2 object before the row; `dev/check_orders.py` |
+| U2, cut-off export rows | fixed, commit 1ff7ae1 | migration `0008_export_snapshot_created.sql`; a new export deletes other-run `export_snapshot_rows` older than a day; `dev/check_export.py` |
+| `If-None-Match: *` on PUT | not built, written down | R2 supports conditional writes, but clients cannot all send the signed header without change: vTodo's MCP tool builds a `curl` with only `Content-Type` and existing API parity tests expect `upload_headers` to be exactly `{"Content-Type": ...}`; see `port/IDEAS.md` |
+
+Proofs for the commits above: `dev/check_orders.py`, `dev/check_close_lock.py`, `dev/check_batch_delete.py` and `dev/check_export.py` pass.
+
 Open:
 
 - vTodo's and vHub's own runbooks don't mention the shared window yet (their folders weren't part of this work).
