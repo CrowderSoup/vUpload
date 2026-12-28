@@ -76,7 +76,7 @@ def main():
         # 2) Sweep of 2,500 stale pending files and objects: same batched counts.
         old = "2026-01-01T00:00:00.000000Z"
         sweep_ids = seed("sweep:1", N, "pending", old, True)
-        fresh = seed("fresh:1", 2, "pending", "2026-12-27T00:00:00.000000Z", True)
+        fresh = seed("fresh:1", 2, "pending", time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime()), True)
         reset()
         rs = w.request("GET", "/cdn-cgi/local/scheduled?format=json")
         c2 = counters()
