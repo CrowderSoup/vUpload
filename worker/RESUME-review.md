@@ -11,6 +11,7 @@ Findings are in `vSuite-blood/reviews/2026-12-27.md`.
 | M14 | commit 07490f6 | `move/restore.py`, shared part in `common/backup/restore.py`; rehearsed from the encrypted backup alone |
 | M19 | commit 119b06c | `move/export.mjs` refuses a folder others can open; the rest is done in the shell of `common/backup/private.py` |
 | Trial B, C, E | the commits "Closed time" and "Runbook" after it | eight objects at a time, uncompressed; one verify, in `open`; schedules 20 minutes ahead; times in `MOVE.md`; `dev/check_calls.py` counts requests and `cf` starts |
+| Export right after opening | commit f10f18e | `move/export_now.py`, `POST /_load/export_now`, one lock (`export_job`), a minute timer, `dev/check_export_now.py` |
 
 Proofs: `dev/check_back.py` (the whole way there and back) passes on 4fb5c65. With the old code it fails for M8 (refuses the confirmed id),
 and with only the old `psql` call for M9 (`E2BIG`; this laptop has 16 KB pages, so its limit is 512 KB instead of 128 KB).
