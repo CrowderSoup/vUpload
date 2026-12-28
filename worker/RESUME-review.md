@@ -10,6 +10,7 @@ Findings are in `vSuite-blood/reviews/2026-12-27.md`.
 | M12 | fixed, commit 6f519d7 | `move/back.mjs` brings a changed key, limit or type of an app back too; it still refuses another name |
 | M14 | commit 07490f6 | `move/restore.py`, shared part in `common/backup/restore.py`; rehearsed from the encrypted backup alone |
 | M19 | commit 119b06c | `move/export.mjs` refuses a folder others can open; the rest is done in the shell of `common/backup/private.py` |
+| Trial B, C, E | the commits "Closed time" and "Runbook" after it | eight objects at a time, uncompressed; one verify, in `open`; schedules 20 minutes ahead; times in `MOVE.md`; `dev/check_calls.py` counts requests and `cf` starts |
 
 Proofs: `dev/check_back.py` (the whole way there and back) passes on 4fb5c65. With the old code it fails for M8 (refuses the confirmed id),
 and with only the old `psql` call for M9 (`E2BIG`; this laptop has 16 KB pages, so its limit is 512 KB instead of 128 KB).
