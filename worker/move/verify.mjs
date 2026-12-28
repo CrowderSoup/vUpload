@@ -5,7 +5,7 @@
 // Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/verify.mjs --sqlite FILE | --d1-id ID
 // A ready file whose object the old server already misses is a known old fault only when its id
 // is confirmed with --confirm-old-missing ID (may repeat or be comma-separated).
-import { confirmedOldMissing, die, openD1, readArgs, readExport, refuseIfOpened, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
+import { confirmedOldMissing, die, openD1, readArgs, readExport, refuseIfOpened, sha256Hex, sourceStore, targetStore, together } from "./lib.mjs";
 
 const { flags } = readArgs();
 const oldMissing = confirmedOldMissing();
@@ -86,17 +86,15 @@ try {
 	for (const key of srcList.keys()) if (!dstList.has(key)) problems.push(`R2 missing object ${key}`);
 	for (const key of dstList.keys()) if (!srcList.has(key) && !allowedTargetOnly.has(key)) problems.push(`R2 has extra object ${key}`);
 	let checkedObjects = 0;
-	for (const key of srcList.keys()) {
-		if (!dstList.has(key)) continue;
-		const s = await source.get(key);
-		const t = await target.get(key);
-		if (!s || !t) { problems.push(`object disappeared while verifying ${key}`); continue; }
+	await together([...srcList.keys()].filter((key) => dstList.has(key)), async (key) => {
+		const [s, t] = await Promise.all([source.get(key), target.get(key)]);
+		if (!s || !t) { problems.push(`object disappeared while verifying ${key}`); return; }
 		if (s.bytes.length !== t.bytes.length) problems.push(`object ${key} size: Spaces=${s.bytes.length} R2=${t.bytes.length}`);
 		if (s.contentType !== t.contentType) problems.push(`object ${key} content-type: Spaces=${JSON.stringify(s.contentType)} R2=${JSON.stringify(t.contentType)}`);
 		const hs = sha256Hex(s.bytes), ht = sha256Hex(t.bytes);
 		if (hs !== ht) problems.push(`object ${key} sha256: Spaces=${hs} R2=${ht}`);
 		checkedObjects++;
-	}
+	});
 	if (problems.length) {
 		for (const p of problems.slice(0, 30)) console.error("move: " + p);
 		if (problems.length > 30) console.error(`move: and ${problems.length - 30} more`);

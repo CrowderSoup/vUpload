@@ -327,6 +327,17 @@ export function requireClosed(d1) {
 	return rows[0];
 }
 
+// Several at a time: one object after another is mostly waiting, and the app is closed meanwhile. The first error stops it.
+export async function together(items, work, n = Math.max(1, Number(process.env.MOVE_AT_ONCE || 8))) {
+	const queue = [...items];
+	let failed = false;
+	await Promise.all(Array.from({ length: Math.min(n, queue.length) }, async () => {
+		while (queue.length && !failed) {
+			try { await work(queue.shift()); } catch (e) { failed = true; throw e; }
+		}
+	}));
+}
+
 export function sha256Hex(data) {
 	return createHash("sha256").update(data).digest("hex");
 }
@@ -382,6 +393,8 @@ export class S3Store {
 		for (const part of [this.region, "s3", "aws4_request"]) k = createHmac("sha256", k).update(part).digest();
 		const signature = createHmac("sha256", k).update(stringToSign).digest("hex");
 		headers.authorization = `AWS4-HMAC-SHA256 Credential=${this.accessKey}/${scope}, SignedHeaders=${signed}, Signature=${signature}`;
+		// As it is stored: compressed on the way, a text has another length, or none in the answer to HEAD.
+		headers["accept-encoding"] = "identity";
 		const url = this.origin + path + (canonicalQuery ? "?" + canonicalQuery : "");
 		const res = await fetch(url, {
 			method,
@@ -424,7 +437,7 @@ export class S3Store {
 		if (res.status === 404) return null;
 		if (!res.ok) throw new Error(`HEAD ${key} answered ${res.status}`);
 		return {
-			size: Number(res.headers.get("content-length")),
+			size: res.headers.has("content-length") ? Number(res.headers.get("content-length")) : null,
 			contentType: res.headers.get("content-type") || "",
 			etag: (res.headers.get("etag") || "").replace(/^"|"$/g, ""),
 		};
@@ -436,7 +449,7 @@ export class S3Store {
 		const bytes = Buffer.from(await res.arrayBuffer());
 		return {
 			bytes,
-			size: Number(res.headers.get("content-length") ?? bytes.length),
+			size: bytes.length,
 			contentType: res.headers.get("content-type") || "",
 			etag: (res.headers.get("etag") || "").replace(/^"|"$/g, ""),
 		};

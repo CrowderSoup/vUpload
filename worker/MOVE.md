@@ -201,15 +201,15 @@ ones again. Nobody has used the new ones, so nothing is lost. After row 6 the wa
    - `DATABASE_URL=... node worker/move/export.mjs "$PRIVATE/pass2.json"`
    - `node worker/move/load.mjs "$PRIVATE/pass2.json" --d1-id "$VUPLOAD_D1_ID"`
    - `SPACES_* R2_* node worker/move/copy.mjs --prune --d1-id "$VUPLOAD_D1_ID"`
-   - `DATABASE_URL=... SPACES_* R2_* node worker/move/verify.mjs --d1-id "$VUPLOAD_D1_ID"`
-   `verify.mjs` must exit 0: every app/file row by content, the apps sequence continuing from
+   Don't run `verify.mjs` here: `open.mjs` (step 5) runs it itself and opens nothing unless it passes, so doing it before only
+   keeps the apps closed longer. By itself it is for rehearsals. What it checks: every app/file row by content, the apps sequence continuing from
    `last_value/is_called`, every ready file's object existing, and every object key in both
    directions by size, content type and sha256. If the old server already misses an object for a
    ready file, verify fails and names it as a known old fault; only a reviewed id passed with
    `--confirm-old-missing <file-id>` lists it as `KNOWN OLD FAULT` instead of a pass.
    If anything is missing/extra/different, stop here: fix/rerun the passes while the old service is
    frozen and old data is intact. Do not proceed on a failed verification.
-5. **Open explicitly, then switch apps:** only after step 4 verification passes, run
+5. **Open explicitly, then switch apps:** run
    `DATABASE_URL=... SPACES_* R2_* node worker/move/open.mjs --d1-id "$VUPLOAD_D1_ID"` (it reruns
    `verify.mjs` itself and writes the open marker only on success; if verification fails the Worker
    stays 503 and the sweep still does nothing). Pass it the same `--confirm-old-missing` ids as `verify.mjs`, and

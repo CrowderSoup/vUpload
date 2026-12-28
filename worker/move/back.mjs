@@ -4,7 +4,7 @@
 // Never deletes or overwrites an old Spaces object. Verifies rows and objects afterwards.
 // Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/back.mjs --sqlite FILE | --d1-id ID [--dry-run | --apply]
 // Give the same --confirm-old-missing ids as open.mjs got: files the old server had lost before the move.
-import { confirmedOldMissing, die, openD1, psql, readArgs, readExport, requireClosed, sha256Hex, sourceStore, targetStore, sqlQuote } from "./lib.mjs";
+import { confirmedOldMissing, die, openD1, psql, readArgs, readExport, requireClosed, sha256Hex, sourceStore, targetStore, together, sqlQuote } from "./lib.mjs";
 
 const { positional, flags } = readArgs();
 if (positional.length) die("usage: back.mjs --sqlite FILE | --d1-id ID [--dry-run | --apply]");
@@ -55,13 +55,13 @@ function stateSignature(apps, files, refs) {
 // apps/files row names (or a leftover upload object) never matters to the copy back.
 async function referencedObjectState(cur) {
 	const refs = {};
-	for (const f of cur.files.values()) {
+	await together(cur.files.values(), async (f) => {
 		const name = cur.apps.get(f.app_id)?.name;
-		if (!name) continue;
+		if (!name) return;
 		const key = `${name}/${f.id}`;
 		const h = await newStore.head(key);
 		refs[key] = h ? { size: Number(h.size), etag: String(h.etag ?? "") } : null;
-	}
+	});
 	return refs;
 }
 
@@ -98,7 +98,7 @@ async function plan() {
 	const refs = await referencedObjectState(cur);
 	const planSignature = stateSignature(cur.apps, cur.files, refs);
 	const objectsToCopy = [];
-	for (const f of cur.files.values()) {
+	await together(cur.files.values(), async (f) => {
 		const name = appName.get(f.app_id);
 		const key = `${name}/${f.id}`;
 		const inNew = Boolean(refs[key]), inOld = oldKeys.has(key);
@@ -107,18 +107,17 @@ async function plan() {
 			if (inOld || !oldMissing.has(f.id)) die(`ready file ${f.id} has no object ${key} in R2; refusing to go back${inOld ? "" : ` (if the old server had lost it before the move: --confirm-old-missing ${f.id})`}`);
 			console.log(`KNOWN OLD FAULT: neither side has object ${key} for ready file ${f.id} (confirmed by id)`);
 		}
-		if (!inNew) continue;
-		const n = await newStore.get(key);
+		if (!inNew) return;
+		const [n, o] = await Promise.all([newStore.get(key), inOld ? oldStore.get(key) : null]);
 		if (!n) die(`object ${key} disappeared from R2 while planning`);
 		if (inOld) {
-			const o = await oldStore.get(key);
 			if (!o || o.bytes.length !== n.bytes.length || o.contentType !== n.contentType || sha256Hex(o.bytes) !== sha256Hex(n.bytes)) {
 				die(`old Spaces object ${key} already exists with different bytes/type; refusing to overwrite it`);
 			}
 		} else {
 			objectsToCopy.push({ key, id: f.id, size: n.bytes.length });
 		}
-	}
+	});
 	return { pg, pgApps, pgFiles, cur, appsAdded, appsChanged, added, changed, deleted, oldKeys, objectsToCopy, planSignature };
 }
 
@@ -137,7 +136,7 @@ if (!apply) {
 }
 
 // Apply objects first: never overwrite/delete an old Spaces object.
-for (const o of p.objectsToCopy) {
+await together(p.objectsToCopy, async (o) => {
 	const n = await newStore.get(o.key);
 	if (!n) die(`object ${o.key} disappeared from R2 during apply`);
 	const existing = await oldStore.head(o.key);
@@ -146,10 +145,10 @@ for (const o of p.objectsToCopy) {
 		if (!oldObj || sha256Hex(oldObj.bytes) !== sha256Hex(n.bytes) || oldObj.contentType !== n.contentType) {
 			die(`old Spaces object ${o.key} appeared with different bytes/type; refusing to overwrite it`);
 		}
-		continue;
+		return;
 	}
 	await oldStore.put(o.key, n.bytes, n.contentType);
-}
+});
 
 // An upload or row change that arrived after planning (an old presigned PUT can still land even
 // while the API is closed) must not be missed: recheck before changing old Postgres.
@@ -203,29 +202,27 @@ const oldAfter = new Set((await oldStore.list()).map((e) => e.key));
 for (const k of p.oldKeys) if (!oldAfter.has(k)) problems.push(`old Spaces object ${k} disappeared`);
 let checked = 0;
 const checkedKeys = new Set();
-for (const f of cur2.files.values()) {
+await together(cur2.files.values(), async (f) => {
 	const key = `${f.app_name}/${f.id}`;
-	if (checkedKeys.has(key)) continue;
+	if (checkedKeys.has(key)) return;
 	checkedKeys.add(key);
-	const n = await newStore.get(key);
+	const [n, o] = await Promise.all([newStore.get(key), oldAfter.has(key) ? oldStore.get(key) : null]);
 	if (!n) {
 		if (f.status === "ready" && !oldMissing.has(f.id)) problems.push(`ready file ${f.id} has no object ${key} in R2 during verification`);
-		continue;
+		return;
 	}
-	if (!oldAfter.has(key)) { problems.push(`old Spaces missing object ${key}`); continue; }
-	const o = await oldStore.get(key);
-	if (!o) { problems.push(`object ${key} disappeared during verification`); continue; }
+	if (!oldAfter.has(key)) { problems.push(`old Spaces missing object ${key}`); return; }
+	if (!o) { problems.push(`object ${key} disappeared during verification`); return; }
 	if (o.bytes.length !== n.bytes.length) problems.push(`object ${key} size differs`);
 	if (o.contentType !== n.contentType) problems.push(`object ${key} type differs`);
 	if (sha256Hex(o.bytes) !== sha256Hex(n.bytes)) problems.push(`object ${key} sha256 differs`);
 	checked++;
-}
-for (const f of cur2.files.values()) {
-	if (f.status !== "ready") continue;
+});
+await together([...cur2.files.values()].filter((f) => f.status === "ready"), async (f) => {
 	const key = `${f.app_name}/${f.id}`;
 	const h = await oldStore.head(key);
 	if (!h && !oldMissing.has(f.id)) problems.push(`old Spaces missing ready file object ${key}`);
-}
+});
 if (problems.length) {
 	for (const x of problems.slice(0, 30)) console.error("move: " + x);
 	if (problems.length > 30) console.error(`move: and ${problems.length - 30} more`);

@@ -3,7 +3,7 @@
 // content types and bytes. Restartable: existing matching objects are skipped. Pass --prune
 // on the short second pass to remove target keys that are no longer in the source.
 // Usage: [SPACES_* R2_* VUPLOAD_D1_ID|VUPLOAD_D1_SQLITE] node worker/move/copy.mjs [--prune]
-import { die, openD1, readArgs, refuseIfOpened, sha256Hex, sourceStore, targetStore } from "./lib.mjs";
+import { die, openD1, readArgs, refuseIfOpened, sourceStore, targetStore, together } from "./lib.mjs";
 
 const { flags } = readArgs();
 const prune = flags.prune === true;
@@ -17,22 +17,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const sourceEntries = await source.list();
 const sourceByKey = new Map(sourceEntries.map((e) => [e.key, e]));
+// The sizes are those of the listings: an answer to HEAD may come without one.
+const targetSizes = new Map((await target.list()).map((e) => [e.key, e.size]));
 let copied = 0, skipped = 0, pruned = 0;
-for (const entry of sourceEntries) {
-	const src = await source.head(entry.key);
-	if (!src) continue; // deleted from source while copying (old app is still running during the bulk pass)
-	const dst = await target.head(entry.key);
-	if (dst && dst.size === src.size && dst.etag === src.etag && dst.contentType === src.contentType) {
+await together(sourceEntries, async (entry) => {
+	const [src, dst] = await Promise.all([source.head(entry.key), targetSizes.has(entry.key) ? target.head(entry.key) : null]);
+	if (!src) return; // deleted from source while copying (old app is still running during the bulk pass)
+	if (dst && targetSizes.get(entry.key) === entry.size && dst.etag === src.etag && dst.contentType === src.contentType) {
 		skipped++;
 	} else {
 		const obj = await source.get(entry.key);
-		if (!obj) continue;
-		if (obj.size !== src.size) throw new Error(`source ${entry.key} changed size while reading (${src.size} -> ${obj.size}); rerun the pass`);
+		if (!obj) return;
+		if (obj.size !== entry.size) throw new Error(`source ${entry.key} changed size while reading (${entry.size} -> ${obj.size}); rerun the pass`);
 		await target.put(entry.key, obj.bytes, obj.contentType);
 		copied++;
 	}
 	if (pauseMs) await sleep(pauseMs);
-}
+});
 if (prune) {
 	const targetEntries = await target.list();
 	for (const t of targetEntries) {
