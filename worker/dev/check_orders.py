@@ -165,6 +165,39 @@ def main():
         ok("D2: complete then marks ready and its object is still there",
            bc.get("r") and bc["r"].status == 200 and rows("SELECT status FROM files WHERE id=?", (fid,))[0]["status"] == "ready" and s3.head(key).status == 200 and not ready_without_object(),
            (bc.get("r") and bc["r"].status, ready_without_object()))
+
+        # U1: delete removes the R2 object first and the row after it. Stopped between the two, the
+        # object is gone and the row still exists (pending), so a retry finishes and nothing is orphaned.
+        fid, key = declare_file("order:1")
+        assert complete(fid).status == 200
+        gate(w, "delete.after_object", "hold")
+        td, bd = thread(lambda: w.request("DELETE", f"/v1/files/{fid}", headers=AUTH))
+        ok("U1: single delete pauses after the object is deleted, before the row", wait_arrived(w, "delete.after_object"), gate_status(w, "delete.after_object"))
+        mid = rows("SELECT status FROM files WHERE id=?", (fid,))
+        ok("U1: at the pause the object is gone and the row still exists (not dropped first)",
+           s3.head(key).status == 404 and mid and mid[0]["status"] == "pending" and not ready_without_object(),
+           (s3.head(key).status, mid, ready_without_object()))
+        gate(w, "delete.after_object", "release")
+        td.join(8)
+        ok("U1: after release the row is gone and delete answered 204",
+           bd.get("r") and bd["r"].status == 204 and not rows("SELECT 1 FROM files WHERE id=?", (fid,)),
+           (bd.get("r") and bd["r"].status, rows("SELECT 1 FROM files WHERE id=?", (fid,))))
+
+        # U1 owner delete: objects first, rows after.
+        o1, k1 = declare_file("order:2"); assert complete(o1).status == 200
+        o2, k2 = declare_file("order:2"); assert complete(o2).status == 200
+        gate(w, "owner.after_object", "hold")
+        tdo, bdo = thread(lambda: w.request("DELETE", "/v1/owners/order:2", headers=AUTH))
+        ok("U1 owner delete pauses after objects are deleted, before rows", wait_arrived(w, "owner.after_object"), gate_status(w, "owner.after_object"))
+        left = rows("SELECT id FROM files WHERE owner='order:2' ORDER BY id")
+        ok("U1 owner delete: objects gone and rows still there at the pause",
+           s3.head(k1).status == 404 and s3.head(k2).status == 404 and len(left) == 2 and not ready_without_object(),
+           (s3.head(k1).status, s3.head(k2).status, left))
+        gate(w, "owner.after_object", "release")
+        tdo.join(8)
+        ok("U1 owner delete finishes with 204? 200 deleted=2 and no rows",
+           bdo.get("r") and bdo.get("r").status == 200 and bdo.get("r").json == {"deleted": 2} and not rows("SELECT 1 FROM files WHERE owner='order:2'"),
+           (bdo.get("r") and (bdo.get("r").status, bdo.get("r").body), rows("SELECT 1 FROM files WHERE owner='order:2'")))
     finally:
         w.stop(); shutil.rmtree(work, ignore_errors=True)
     if failed:

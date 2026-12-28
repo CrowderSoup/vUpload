@@ -389,21 +389,25 @@ fn delete_locked(app: App, file_id: str) -> artery.Response needs { Db, artery.F
     }
     let key = "${f.app_name}/${f.id}"
     pause_point("delete.locked")
-    // Remove the row first: the guard trigger blocks this after close before any R2 object is
-    // deleted, so a row still referenced never loses its bytes. The delete trigger drops its lock.
-    let del = Db.query("DELETE FROM files WHERE id = ? AND app_id = ? RETURNING id", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
-    if del.len() != 1 { return err_response(404, "not_found", "no such file") }
+    // First mark the row pending through D1: the guard trigger blocks the write after close before any
+    // R2 object is deleted, and if this Worker stops later the row is known to clean-up and a retry.
+    let mark = Db.run("UPDATE files SET status = 'pending' WHERE id = ? AND app_id = ?", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
+    if mark.changes != 1 { return err_response(404, "not_found", "no such file") }
     let removed: Result<bool, artery.BindingError> = try {
         r2_delete(key)?
         .Ok(true)
     } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) }
     match removed {
         .Ok(_) => {
+            // The object is gone first; only then the row. A stop before this leaves a pending row
+            // that sweep or a retry removes, never an object with no row that knows it.
             pause_point("delete.after_object")
+            let del = Db.query("DELETE FROM files WHERE id = ? AND app_id = ? RETURNING id", [vsuite.text(f.id.clone()), vsuite.int(app.id)])?
+            if del.len() != 1 { return err_response(404, "not_found", "no such file") }
             no_content()
         },
         .Err(e) => {
-            let _ = restore_file_row(f.clone())
+            let _ = restore_file_row(f.clone());
             fail e
         },
     }
@@ -507,26 +511,29 @@ fn delete_owner(req: artery.Request, app: App, raw_owner: str, now: i64) -> arte
     let until = now + LOCK_LEASE_US
     let deleted: i64 = 0
     while true {
+        pause_point("owner.locked")
         let keys = claim_owner_batch(app.clone(), owner.clone(), token.clone(), until, now)?
         if keys.len() == 0 { break }
         let n_batch = keys.len().to_i64()
-        pause_point("owner.locked")
-        // Delete the rows first (guard trigger refuses after close, before any object is deleted);
-        // the delete trigger drops their locks. On R2 failure the rows are restored as pending.
-        let rows: Vec<artery.Row> = Db.query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id, app_id, owner, filename, content_type, size, status, created_at, completed_at", [vsuite.text(token.clone())])?
-        if rows.len().to_i64() != n_batch {
-            restore_pending_rows(rows)
-            fail artery.BindingError { binding: "delete", reason: "owner delete removed ${rows.len()} rows for ${n_batch} claimed keys" }
-        }
+        // The claim itself is a guarded D1 write, and its trigger marks the rows pending before any
+        // R2 object goes. Delete the objects first; only then the rows. A stop between leaves pending
+        // rows (and locks) that sweep or a retry removes, never an object unknown to every row.
         let result: Result<i64, artery.BindingError> = try {
             r2_delete_many(keys)?
             pause_point("owner.after_object")
-            .Ok(rows.len().to_i64())
+            .Ok(n_batch)
         } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) };
         match result {
-            .Ok(n) => { deleted += n }
+            .Ok(n) => {
+                let rows: Vec<artery.Row> = Db.query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id", [vsuite.text(token.clone())])?
+                if rows.len().to_i64() != n_batch {
+                    let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
+                    fail artery.BindingError { binding: "delete", reason: "owner delete removed ${rows.len()} rows for ${n_batch} claimed keys" }
+                }
+                deleted += n
+            },
             .Err(e) => {
-                restore_pending_rows(rows)
+                let _ = try { delete_locks_by_token(token.clone())?; true } catch { artery.BindingError { .. } => false };
                 fail e
             }
         }
