@@ -190,6 +190,9 @@ def main():
            and old_spaces.head(late_key).status == 200 and old_spaces.get(late_key).raw == late_data
            and pg.psql(f"SELECT status FROM files WHERE id = '{late_id}'") == "pending",
            (next(f for f in d1_files if f["id"] == late_id), old_spaces.head(late_key).status))
+        loose = os.path.join(work, "loose"); os.mkdir(loose); os.chmod(loose, 0o755)
+        r = node(["move/export.mjs", os.path.join(loose, "x.json")], r2_env, check=False); made = node(["move/export.mjs", os.path.join(work, "own", "x.json")], r2_env, check=False)
+        ok("M19 an export only goes into a folder that nobody else can open", r.returncode == 1 and "opened by others" in r.stderr and not os.listdir(loose) and made.returncode == 0 and os.stat(os.path.join(work, "own")).st_mode & 0o777 == 0o700, (r.returncode, r.stderr, made.stderr))
         exp2_path = os.path.join(work, "exp2.json")
         r = node(["move/export.mjs", exp2_path], r2_env); assert r.returncode == 0, r.stderr
         exp2 = json.load(open(exp2_path))
@@ -216,15 +219,15 @@ def main():
         r = w.request("GET", f"/v1/files/{sample}", headers=auth)
         ok("reopened new app still serves its state after the full way back",
            r.status == 200 and r.json.get("status") == "ready", (r.status, r.body[:200]))
-    finally:
-        for obj in (go, w, s3):
-            try:
         # Last: the old server sweeps uploads that were never finished as soon as it starts.
         go = GoServer(binary, db_url, s3.endpoint, "crowdersoup-vupload"); one = f"/v1/files/{next(iter(new_ids))}"
         by_old, by_new = (go.request("GET", one, headers={"authorization": "Bearer " + k}).status for k in (key, new_key))
         pdf = go.request("POST", "/v1/uploads", body={"owner": "workspace:1", "filename": "limits-m12.pdf", "content_type": "application/pdf", "size": 15 << 20}, headers=auth).status
         go.stop(); go = None; pg.psql("DELETE FROM files WHERE filename = 'limits-m12.pdf'")
         ok("M12 the old server takes the rotated key and the new limits, and not the old key", (by_old, by_new, pdf) == (401, 200, 201), (by_old, by_new, pdf))
+    finally:
+        for obj in (go, w, s3):
+            try:
                 if obj: obj.stop()
             except Exception: pass
         pg.stop(); shutil.rmtree(work, ignore_errors=True)
