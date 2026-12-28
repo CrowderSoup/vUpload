@@ -1,6 +1,6 @@
 """Rehearse the way back after opening: move old Go/Postgres/Spaces -> D1/R2, open, upload 5,
 delete 2, dry-run back, apply back, verify old Postgres and Spaces; deleted old objects stay."""
-import hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile, uuid
+import hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, uuid
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from go_support import (Postgres, S3Standin, Worker, S3Client, build_go, go_cli, GoServer, put_presigned,
@@ -158,6 +158,31 @@ def main():
            and not ({f"vtodo/{i}" for i in deleted} & before_r2)
            and before_old == {f"vtodo/{i}" for i in old_ids}, (len(new_ids), len(before_pg), len(before_r2), len(before_old), late_key in before_r2))
 
+        # Old-side additions, changes and deletions since the move snapshot stop back before any write.
+        pg.psql("CREATE TABLE proof_old_files AS SELECT * FROM files")
+        changed_id = next(iter(old_ids))
+        deleted_id = list(old_ids)[1]
+        old_added_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        app_id = int(pg.psql("SELECT id FROM apps ORDER BY id LIMIT 1"))
+        pg.psql(f"UPDATE files SET filename = 'SECRET-OLD-FILENAME.png' WHERE id = '{changed_id}'")
+        pg.psql(f"DELETE FROM files WHERE id = '{deleted_id}'")
+        pg.psql(f"INSERT INTO files (id, app_id, owner, filename, content_type, size, status, created_at, completed_at) VALUES ('{old_added_id}', {app_id}, 'workspace:1', 'old-added.png', 'image/png', 10, 'ready', '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')")
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], r2_env, check=False)
+        old_conflicts = [ln for ln in r.stderr.splitlines() if ln.startswith("CONFLICT ")]
+        ok("back refuses old-side added, changed and deleted rows since the move snapshot, naming only table and row",
+           r.returncode != 0 and len(old_conflicts) == 3 and all(re.fullmatch(r"CONFLICT files row \d+", ln) for ln in old_conflicts)
+           and "SECRET-OLD-FILENAME" not in (r.stdout + r.stderr)
+           and old_added_id not in (r.stdout + r.stderr) and changed_id not in (r.stdout + r.stderr)
+           and pg.psql(f"SELECT filename FROM files WHERE id = '{changed_id}'") == "SECRET-OLD-FILENAME.png"
+           and pg.psql(f"SELECT COUNT(*) FROM files WHERE id = '{old_added_id}'") == "1"
+           and pg.psql(f"SELECT COUNT(*) FROM files WHERE id = '{deleted_id}'") == "0"
+           and old_keys() == before_old and r2_keys() == before_r2,
+           (r.returncode, r.stderr[:700], old_conflicts))
+        pg.psql("DELETE FROM files")
+        pg.psql("INSERT INTO files SELECT * FROM proof_old_files")
+        pg.psql("DROP TABLE proof_old_files")
+        ok("test restored old files before the back rehearsal", pg_ids() == before_pg, (len(pg_ids()), len(before_pg)))
+
         # Dry run first: no writes anywhere.
         r = node(["move/back.mjs", "--sqlite", d1, "--dry-run"], r2_env, check=False)
         ok("M8 back names a missing file nobody confirmed", r.returncode != 0 and f"--confirm-old-missing {lost_id}" in r.stderr, (r.returncode, r.stderr[:400]))
@@ -190,6 +215,22 @@ def main():
            and old_spaces.head(late_key).status == 200 and old_spaces.get(late_key).raw == late_data
            and pg.psql(f"SELECT status FROM files WHERE id = '{late_id}'") == "pending",
            (next(f for f in d1_files if f["id"] == late_id), old_spaces.head(late_key).status))
+        # Going back again with the old app untouched stays possible; old-side change since then stops it.
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], r2_env, check=False)
+        ok("second way back with old app untouched succeeds and changes nothing",
+           r.returncode == 0 and "Back applied" in r.stdout and "add 0 files" in r.stdout and "update 0" in r.stdout
+           and "delete 0 old Postgres rows" in r.stdout and "copy 0 objects" in r.stdout, (r.returncode, r.stdout, r.stderr))
+        mut_id = next(iter(new_ids))
+        orig_name = pg.psql(f"SELECT filename FROM files WHERE id = '{mut_id}'")
+        pg.psql(f"UPDATE files SET filename = 'SECRET-OLD-AFTER-BACK.png' WHERE id = '{mut_id}'")
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], r2_env, check=False)
+        last_conflicts = [ln for ln in r.stderr.splitlines() if ln.startswith("CONFLICT ")]
+        ok("second way back refuses an old-side change since the last way back, naming only table and row",
+           r.returncode != 0 and len(last_conflicts) == 1 and re.fullmatch(r"CONFLICT files row \d+", last_conflicts[0])
+           and "SECRET-OLD-AFTER-BACK" not in (r.stdout + r.stderr) and mut_id not in (r.stdout + r.stderr)
+           and pg.psql(f"SELECT filename FROM files WHERE id = '{mut_id}'") == "SECRET-OLD-AFTER-BACK.png",
+           (r.returncode, r.stderr[:500], last_conflicts))
+        pg.psql(f"UPDATE files SET filename = '{orig_name}' WHERE id = '{mut_id}'")
         loose = os.path.join(work, "loose"); os.mkdir(loose); os.chmod(loose, 0o755)
         r = node(["move/export.mjs", os.path.join(loose, "x.json")], r2_env, check=False); made = node(["move/export.mjs", os.path.join(work, "own", "x.json")], r2_env, check=False)
         ok("M19 an export only goes into a folder that nobody else can open", r.returncode == 1 and "opened by others" in r.stderr and not os.listdir(loose) and made.returncode == 0 and os.stat(os.path.join(work, "own")).st_mode & 0o777 == 0o700, (r.returncode, r.stderr, made.stderr))

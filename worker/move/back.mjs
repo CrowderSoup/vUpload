@@ -41,6 +41,56 @@ const APP_FIELDS = ["id", "name", "key_hash", "max_file_bytes", "max_owner_bytes
 const sameApp = (a, b) => sameAppJson(a, b);
 function sameAppJson(a, b) { return APP_FIELDS.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k])); }
 
+function readBaseline() {
+	let rows;
+	try {
+		rows = d1.query("SELECT snapshot FROM move_back_baseline WHERE id = 1 LIMIT 1");
+	} catch (e) {
+		die("cannot read move_back_baseline (apply the Worker's migrations before going back): " + (e?.message ?? e));
+	}
+	if (rows.length !== 1) die("no move snapshot baseline in D1; refusing to go back without one");
+	let snap;
+	try { snap = JSON.parse(rows[0].snapshot); } catch (e) { die("move snapshot baseline is not JSON; refusing"); }
+	if (!snap || !Array.isArray(snap.apps) || !Array.isArray(snap.files)) die("move snapshot baseline has an unexpected shape; refusing");
+	return snap;
+}
+
+function baselineRecord(state) {
+	const pick = (row, fields) => {
+		const out = {};
+		for (const k of fields) out[k] = row[k];
+		return out;
+	};
+	const apps = [...state.apps.values()].sort((a, b) => a.id - b.id).map((a) => pick(a, APP_FIELDS));
+	const files = [...state.files.values()].sort((x, y) => {
+		if (x.created_at !== y.created_at) return x.created_at < y.created_at ? -1 : 1;
+		return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
+	}).map((f) => ({ ...pick(f, FILE_FIELDS), app_name: f.app_name }));
+	return { apps, files };
+}
+
+function oldSideConflicts(pg, pgApps, pgFiles) {
+	const base = readBaseline();
+	const baseApps = new Map(base.apps.map((a) => [a.id, a]));
+	const baseFiles = new Map(base.files.map((f) => [f.id, f]));
+	const conflicts = [];
+	pg.apps.forEach((a, idx) => {
+		const b = baseApps.get(a.id);
+		if (!b || !sameApp(b, a)) conflicts.push(["apps", idx + 1]);
+	});
+	base.apps.forEach((b, idx) => {
+		if (!pgApps.has(b.id)) conflicts.push(["apps", idx + 1]);
+	});
+	pg.files.forEach((f, idx) => {
+		const b = baseFiles.get(f.id);
+		if (!b || !sameFile(b, f)) conflicts.push(["files", idx + 1]);
+	});
+	base.files.forEach((b, idx) => {
+		if (!pgFiles.has(b.id)) conflicts.push(["files", idx + 1]);
+	});
+	return conflicts;
+}
+
 function stateSignature(apps, files, refs) {
 	const a = [...apps.values()].sort((x, y) => x.id - y.id);
 	const f = [...files.values()].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
@@ -69,6 +119,11 @@ async function plan() {
 	const pg = readExport(); validatePg(pg);
 	const pgApps = new Map(pg.apps.map((a) => [a.id, a]));
 	const pgFiles = new Map(pg.files.map((f) => [f.id, f]));
+	const oldConflicts = oldSideConflicts(pg, pgApps, pgFiles);
+	if (oldConflicts.length) {
+		for (const [table, row] of oldConflicts) console.error(`CONFLICT ${table} row ${row}`);
+		die("old vUpload database changed since the move snapshot or last way back; nothing written");
+	}
 	const cur = d1State();
 	const appsAdded = [], appsChanged = [];
 	for (const a of cur.apps.values()) {
@@ -228,6 +283,16 @@ if (problems.length) {
 	if (problems.length > 30) console.error(`move: and ${problems.length - 30} more`);
 	d1.close();
 	process.exit(1);
+}
+const baselineNow = baselineRecord(cur2);
+try {
+	d1.transaction(() => {
+		d1.exec("DELETE FROM move_back_baseline");
+		d1.exec(`INSERT INTO move_back_baseline (id, snapshot) VALUES (1, ${sqlQuote(JSON.stringify(baselineNow))})`);
+	});
+} catch (e) {
+	d1.close();
+	die("old vUpload rows were updated, but the D1 move snapshot baseline could not be renewed: " + (e?.message ?? e));
 }
 console.log(`Back applied: ${summary}; verified ${pg2.files.length} files in old Postgres, ${checked} R2 objects in Spaces, ${p.oldKeys.size} old Spaces objects kept.`);
 d1.close();

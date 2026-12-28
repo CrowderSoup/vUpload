@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Close vUpload before going back: /v1 answers 503 with Retry-After again and the sweep/export
 // jobs do nothing. In one atomic D1 batch this also sets closed_at and creates BEFORE
-// INSERT/UPDATE/DELETE guard triggers on every table except move_guard itself (the table list is
+// INSERT/UPDATE/DELETE guard triggers on every table except move_guard and move_back_baseline itself (the table list is
 // read from sqlite_master at close time, skipping sqlite_*, _cf_* and d1_* internals). A request
 // that passed the Worker's earlier check therefore cannot write after closing. The opened_at
 // marker stays. Repeating close is harmless and repairs any missing trigger.
@@ -15,7 +15,7 @@ const d1 = await openD1(flags);
 function qident(name) { return '"' + String(name).replaceAll('"', '""') + '"'; }
 function guardTables() {
 	const rows = d1.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
-	return rows.map((r) => r.name).filter((n) => n !== "move_guard" && !n.startsWith("sqlite_") && !n.startsWith("_cf_") && !n.startsWith("d1_"));
+	return rows.map((r) => r.name).filter((n) => n !== "move_guard" && n !== "move_back_baseline" && !n.startsWith("sqlite_") && !n.startsWith("_cf_") && !n.startsWith("d1_"));
 }
 function guardTriggerSql(table) {
 	const out = [];

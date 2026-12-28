@@ -2,7 +2,7 @@
 // Load a Postgres export into D1 in repeatable batches, then verify every row and the apps sequence.
 // Usage: node worker/move/load.mjs <export.json> --sqlite <file> | --d1-id <id>
 import { readFileSync } from "node:fs";
-import { die, insertBatchSqls, openD1, readArgs, refuseIfOpened, setAppsSequence } from "./lib.mjs";
+import { die, insertBatchSqls, openD1, readArgs, refuseIfOpened, setAppsSequence, sqlQuote } from "./lib.mjs";
 
 const { positional, flags } = readArgs();
 if (positional.length !== 1) die("usage: load.mjs <export.json> [--sqlite FILE | --d1-id ID]");
@@ -90,6 +90,18 @@ function verify(expected) {
 }
 const appRows = data.apps.map((a) => [a.id, a.name, a.key_hash, a.max_file_bytes, a.max_owner_bytes, JSON.stringify(a.allowed_types), a.created_at, a.key_rotated_at]);
 const fileRows = data.files.map((f) => [f.id, f.app_id, f.owner, f.filename, f.content_type, f.size, f.status, f.created_at, f.completed_at]);
+const baseline = {
+	apps: data.apps.map((a) => ({
+		id: a.id, name: a.name, key_hash: a.key_hash, max_file_bytes: a.max_file_bytes,
+		max_owner_bytes: a.max_owner_bytes, allowed_types: a.allowed_types,
+		created_at: a.created_at, key_rotated_at: a.key_rotated_at,
+	})),
+	files: data.files.map((f) => ({
+		id: f.id, app_id: f.app_id, app_name: f.app_name, owner: f.owner, filename: f.filename,
+		content_type: f.content_type, size: f.size, status: f.status,
+		created_at: f.created_at, completed_at: f.completed_at,
+	})),
+};
 try {
 	d1.transaction(() => {
 		d1.exec("DELETE FROM files");
@@ -98,6 +110,8 @@ try {
 		for (const sql of insertBatchSqls("files", ["id", "app_id", "owner", "filename", "content_type", "size", "status", "created_at", "completed_at"], fileRows)) d1.exec(sql);
 		setAppsSequence(d1, expectedSeq);
 		verify(data);
+		d1.exec("DELETE FROM move_back_baseline");
+		d1.exec(`INSERT INTO move_back_baseline (id, snapshot) VALUES (1, ${sqlQuote(JSON.stringify(baseline))})`);
 	});
 	const got = verify(data);
 	console.log(`Loaded and verified ${got.apps.length} apps and ${got.files.length} files; apps_id_seq last_value=${seq.last_value} is_called=${seq.is_called} (D1 seq=${got.seq}, next id=${got.seq + 1})`);
