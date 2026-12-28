@@ -219,8 +219,9 @@ ones again. Nobody has used the new ones, so nothing is lost. After row 6 the wa
    owner usage/delete, and a scheduled sweep in the new Worker. Only now can new writes begin, and
    load/copy/verify refuse to run again.
 6. **Backup, before the names of vTodo and vHub move.** vUpload makes no export before its open marker, so this is
-   the first moment it can. Let the nightly export run once (its schedule is `0 3 * * *` UTC; for today, add a schedule a
-   few minutes ahead in `cloudflare.config.ts`, deploy, and take it out again afterwards), switch `vupload` on in the
+   the first moment it can. Let the nightly export run once (its schedule is `0 3 * * *` UTC. For another moment, add a schedule in
+   `cloudflare.config.ts` and deploy it **at least 20 minutes ahead, before step 3**: one that was deployed 3 minutes ahead never
+   ran, with 15 and 20 it did. Choose a moment just after step 5, so that nobody waits for it; take it out again afterwards), switch `vupload` on in the
    backup, and prove one backup: `vSuite-blood/common/backup/README.md`, "Switching an app on". vHub's photos are in this
    bucket, so vHub's own backup counts only together with this one.
 7. **After cutover:** keep old Postgres/Spaces read-only for the rollback window; revoke temporary
