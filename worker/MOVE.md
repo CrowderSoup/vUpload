@@ -61,7 +61,8 @@ stand-in only.
   objects, so a refusal after close cannot delete an object still referenced by a row.
 - `restore.py` brings vUpload back from the backup alone into a new, empty D1 and bucket: rows, `apps_id_seq` and files, compared
   afterwards: `python3 move/restore.py --backup FOLDER --target d1=ID,bucket=NAME --identity KEY`. Form and runbook:
-  `vSuite-blood/common/backup/README.md`, "Restoring an app to Cloudflare". Afterwards set the secrets below again.
+  `vSuite-blood/common/backup/README.md`, "Restoring an app to Cloudflare". Afterwards set the secrets below again. A key that was rotated after that
+  night is the old one again: rotate it once more before anything can reach the new Worker.
 - `cloudflare_probe.mjs` is the short test-deployment-only probe below.
 
 ## Addresses that upload directly from a browser today
