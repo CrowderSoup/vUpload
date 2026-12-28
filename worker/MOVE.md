@@ -229,6 +229,15 @@ ones again. Nobody has used the new ones, so nothing is lost. After row 6 the wa
    production behavior. Because new writes begin in step 5, `verify.mjs` is a point-in-time check
    from step 4.
 
+## How long it is closed
+
+Measured on Cloudflare on 2026-12-27 (`vSuite-blood/trial/small/REPORT.md`) with 2 apps, 400 files and 396 objects of 90 MB together, before the
+objects went several at a time: **173 s** (load 19, copy 51, verify 57, open 46), and the way back 280 s (dry run 95, apply 184).
+
+Expected now, not measured: **about 45 s**, and the way back about a minute. That is the 13 and 8 `cf` starts of `load` and `open`
+(`dev/check_calls.py` counts them) at the measured 1.4 s each, and two requests an object, twice, at the measured 45 to 60 ms, with
+8 of 16 at a time really gained: 19 + 7 + 17 s. Four times the files is about a minute more. By hand comes on top.
+
 ## Rollback
 
 - **Before step 5** (nothing written to the new Worker): restart the old Go vUpload service and
