@@ -139,6 +139,17 @@ def main():
         ok("export includes apps_id_seq state ahead of MAX(id)", len(seq_rows) == 1 and seq_rows[0] == {"name": "apps_id_seq", "last_value": 5, "is_called": True}, seq_rows)
         ok("snapshot rows are removed after export", rows("SELECT COUNT(*) AS n FROM export_snapshot_rows")[0]["n"] == 0, rows("SELECT COUNT(*) AS n FROM export_snapshot_rows"))
 
+        # U3: rows left by a cut-off export are cleared when a new export starts, once they are older than a day.
+        db("INSERT INTO export_snapshot_rows (run, tbl, ord, row_json, created_at) VALUES ('cutoff-old', 'apps', 1, '{}', ?)", (iso(T - 25 * 3600),))
+        db("INSERT INTO export_snapshot_rows (run, tbl, ord, row_json, created_at) VALUES ('cutoff-recent', 'apps', 1, '{}', ?)", (iso(T - 3600),))
+        rr = scheduled(T)
+        old_left = rows("SELECT run FROM export_snapshot_rows WHERE run = 'cutoff-old'")
+        recent_left = rows("SELECT run FROM export_snapshot_rows WHERE run = 'cutoff-recent'")
+        ok("U3: cut-off snapshot rows older than a day are deleted when a new export starts, recent ones stay",
+           rr.status == 200 and rr.json.get("outcome") == "ok" and not old_left and len(recent_left) == 1,
+           (rr.status, rr.body[:200], old_left, recent_left))
+        db("DELETE FROM export_snapshot_rows WHERE run = 'cutoff-recent'")
+
         # Retention: keep 30 days plus newest 3 verified runs; delete old runs' pieces and manifest,
         # never latest.json.
         T_RET = T + 60 * 86400
@@ -204,10 +215,19 @@ def main():
 
         # --- M14: a backup of that, everything else lost, and back from the backup alone -----------------------------------
         R = rehearsal.Rehearsal(os.path.join(work, "backup"), "vupload", "vupload-r2"); print("with the real age" if R.real_age else "with a stand-in for age")
-        said = R.backup(base, T_RET + 3600)
+        # B3: this export has a ready row whose bytes were never uploaded, so the nightly backup must fail and name it,
+        # while still keeping the verified export and every object it could fetch for the restore proof below.
+        cmd = [sys.executable, "-B", os.path.join(COMMON, "backup.py"), "run", "--config", str(R.folder / "apps.json"),
+               "--state", str(R.state), "--offsite", str(R.offsite), "--recipient-file", str(R.folder / "keys/recipient.txt"),
+               "--min-free-bytes", "1000", "--now", str(T_RET + 3600)]
+        envb = {**R.env, "BACKUP_S3_ENDPOINT": base, "BACKUP_S3_ACCESS_KEY_ID": "test-access", "BACKUP_S3_SECRET_ACCESS_KEY": "test-secret"}
+        rb = subprocess.run(cmd, env=envb, capture_output=True, text=True)
+        ok("B3: nightly backup fails and names the ready row whose object bytes are missing",
+           rb.returncode != 0 and "objects named by rows" in (rb.stdout + rb.stderr) and f"vtodo/{gone_id}" in (rb.stdout + rb.stderr),
+           (rb.returncode, rb.stdout[-500:], rb.stderr[-300:]))
         lost = {t: rows(f"SELECT * FROM {t} ORDER BY id") for t in ("apps", "files")}; seq = rows("SELECT seq FROM sqlite_sequence WHERE name = 'apps'")
         lost_bytes = {k: (s3.get(k).raw, s3.head(k).header("content-type")) for k in s3.list() if not k.startswith("exports/")}
-        ok("an encrypted backup of the last night", "backup ok" in said and len(lost_bytes) == 42, (said, len(lost_bytes)))
+        ok("the encrypted backup holds the verified export and the objects it fetched", (R.state / "vupload/index.json").exists() and len(lost_bytes) == 42, (R.state, len(lost_bytes)))
         w.stop(); shutil.rmtree(work + "/r2"); shutil.rmtree(work + "/d1"); shutil.rmtree(root); shutil.rmtree(R.state)
         there = os.path.join(work, "new"); script = os.path.join(WORKER, "move/restore.py")
         Worker(there + "/v3", bucket="vupload-r2").stop()  # it applies the migrations
