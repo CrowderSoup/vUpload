@@ -15,7 +15,7 @@ const d1 = await openD1(flags);
 function qident(name) { return '"' + String(name).replaceAll('"', '""') + '"'; }
 function guardTables() {
 	const rows = d1.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
-	return rows.map((r) => r.name).filter((n) => n !== "move_guard" && n !== "move_back_baseline" && !n.startsWith("sqlite_") && !n.startsWith("_cf_") && !n.startsWith("d1_"));
+	return rows.map((r) => r.name).filter((n) => !["move_guard", "move_back_baseline", "move_back_baseline_meta"].includes(n) && !n.startsWith("sqlite_") && !n.startsWith("_cf_") && !n.startsWith("d1_"));
 }
 function guardTriggerSql(table) {
 	const out = [];

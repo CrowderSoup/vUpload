@@ -2,6 +2,7 @@
 // No production credentials are read or written here; configuration is environment only.
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
+import { checkD1Sql, checkD1Rows } from "../../../vSuite-blood/common/dev/d1_limits.mjs";
 
 export function die(msg) {
 	console.error("move: " + msg);
@@ -103,6 +104,34 @@ export function batches(items, size) {
 
 export const MAX_SQL_BYTES = 50_000;
 
+const BASELINE_APP_FIELDS = ["id", "name", "key_hash", "max_file_bytes", "max_owner_bytes", "allowed_types", "created_at", "key_rotated_at"];
+const BASELINE_FILE_FIELDS = ["id", "app_id", "owner", "filename", "content_type", "size", "status", "created_at", "completed_at"];
+export function baselineDigest(kind, row) {
+	const fields = kind === "apps" ? BASELINE_APP_FIELDS : BASELINE_FILE_FIELDS;
+	return createHash("sha256").update(JSON.stringify(fields.map((f) => row[f] === undefined ? null : row[f]))).digest("hex");
+}
+export function baselineEntries(apps, files) {
+	const a = [...apps].sort((x, y) => Number(x.id) - Number(y.id));
+	const f = [...files].sort((x, y) => {
+		if (x.created_at !== y.created_at) return x.created_at < y.created_at ? -1 : 1;
+		return String(x.id) < String(y.id) ? -1 : String(x.id) > String(y.id) ? 1 : 0;
+	});
+	const rows = [];
+	a.forEach((row, i) => rows.push(["apps", String(row.id), i + 1, baselineDigest("apps", row)]));
+	f.forEach((row, i) => rows.push(["files", String(row.id), i + 1, baselineDigest("files", row)]));
+	const checksum = createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+	return { rows, checksum };
+}
+export function writeBaseline(d1, state, apps, files) {
+	const { rows, checksum } = baselineEntries(apps, files);
+	d1.exec(`DELETE FROM move_back_baseline WHERE state = ${sqlQuote(state)}`);
+	d1.exec(`DELETE FROM move_back_baseline_meta WHERE state = ${sqlQuote(state)}`);
+	const all = rows.map((r) => [state, ...r]);
+	for (const sql of insertBatchSqls("move_back_baseline", ["state", "kind", "pk", "row_no", "digest"], all)) d1.exec(sql);
+	d1.exec(`INSERT INTO move_back_baseline_meta (state, rows, checksum) VALUES (${sqlQuote(state)}, ${rows.length}, ${sqlQuote(checksum)})`);
+	return { rows: rows.length, checksum };
+}
+
 // Cut rows into INSERT statements of at most maxBytes UTF-8 bytes (and maxRows rows).
 export function insertBatchSqls(table, columns, rows, maxBytes = MAX_SQL_BYTES, maxRows = 200) {
 	const make = (part) => batchInsertSql(table, columns, part);
@@ -201,9 +230,9 @@ export function openD1(flags) {
 			const db = new DatabaseSync(sqlite, { timeout: 10000 });
 			return {
 				kind: "local",
-				query(sql) { return db.prepare(sql).all(); },
-				exec(sql) { db.exec(sql); },
-				tryExec(sql) { try { db.exec(sql); return null; } catch (e) { return String(e?.message ?? e); } },
+				query(sql) { checkD1Sql(sql); const out = db.prepare(sql).all(); checkD1Rows(out); return out; },
+				exec(sql) { checkD1Sql(sql); db.exec(sql); },
+				tryExec(sql) { checkD1Sql(sql); try { db.exec(sql); return null; } catch (e) { return String(e?.message ?? e); } },
 				transaction(fn) {
 					db.exec("BEGIN IMMEDIATE");
 					try {
@@ -217,6 +246,7 @@ export function openD1(flags) {
 				},
 				batch(statements) {
 					if (!Array.isArray(statements) || statements.length === 0) throw new Error("empty D1 batch");
+					for (const sql of statements) checkD1Sql(String(sql));
 					db.exec("BEGIN IMMEDIATE");
 					try {
 						for (const sql of statements) db.exec(String(sql));
@@ -232,24 +262,32 @@ export function openD1(flags) {
 	}
 	if (d1Id) {
 		const run = (sql) => {
-			const r = spawnSync("npx", ["--no-install", "cf", "d1", "query", d1Id, "--sql", sql], {
+			const clean = String(sql);
+			checkD1Sql(clean);
+			const r = spawnSync("npx", ["--no-install", "cf", "d1", "query", d1Id, "--sql", clean], {
 				encoding: "utf8",
 				maxBuffer: 512 * 1024 * 1024,
 			});
 			if (r.error) throw new Error("cf d1 query failed: " + r.error.message);
 			if (r.status !== 0) throw new Error("cf d1 query failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status ?? r.signal}`));
-			return parseCfD1Output(r.stdout);
+			const rows = parseCfD1Output(r.stdout);
+			checkD1Rows(rows);
+			return rows;
 		};
 		const runBatch = (statements) => {
 			if (!Array.isArray(statements) || statements.length === 0) throw new Error("empty D1 batch");
-			const batch = statements.map((sql) => ({ sql: String(sql) }));
+			const clean = statements.map((sql) => String(sql));
+			for (const sql of clean) checkD1Sql(sql);
+			const batch = clean.map((sql) => ({ sql }));
 			const r = spawnSync("npx", ["--no-install", "cf", "d1", "raw", d1Id, "--batch", JSON.stringify(batch)], {
 				encoding: "utf8",
 				maxBuffer: 512 * 1024 * 1024,
 			});
 			if (r.error) throw new Error("cf d1 raw --batch failed: " + r.error.message);
 			if (r.status !== 0) throw new Error("cf d1 raw --batch failed: " + ((r.stderr || r.stdout || "").trim() || `exit ${r.status ?? r.signal}`));
-			return parseCfD1BatchOutput(r.stdout, statements.length);
+			const out = parseCfD1BatchOutput(r.stdout, clean.length);
+			for (const item of out) checkD1Rows(item.results.rows);
+			return out;
 		};
 		return Promise.resolve({
 			kind: "remote",

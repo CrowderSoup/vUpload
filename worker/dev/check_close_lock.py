@@ -81,7 +81,7 @@ def main():
         db("CREATE TABLE later_added (id INTEGER PRIMARY KEY, note TEXT)")
         rc = close()
         closed_at = rows("SELECT closed_at FROM move_guard WHERE id=1")[0]["closed_at"]
-        tables = [r["name"] for r in rows("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'd1_%' AND name NOT IN ('move_guard', 'move_back_baseline')")]
+        tables = [r["name"] for r in rows("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'd1_%' AND name NOT IN ('move_guard', 'move_back_baseline', 'move_back_baseline_meta')")]
         ours = guard_triggers()
         ok("close succeeds and guards every app table in one batch", rc.returncode == 0 and "Closed vUpload" in rc.stdout and closed_at and len(ours) == 3 * len(tables) and any(t.endswith("_later_added") for t in ours), (rc.returncode, rc.stdout, rc.stderr, len(ours), len(tables)))
         ok("existing triggers remain after close", set(before_triggers).issubset(set(triggers())), (before_triggers, triggers()))

@@ -86,6 +86,31 @@ def main():
         c.close()
         ok("all 200 names stored intact and apps sequence is 4", rows == [(name, 200)] and seq is not None and seq[0] == 4, (rows[:1], seq))
 
+        # 5,000 files: baseline digest pieces and file inserts each stay within 50 KB, count/checksum last.
+        d1m = os.path.join(work, "d1m.sqlite"); make_db(d1m)
+        logm = os.path.join(work, "cfm.log"); open(logm, "w").close()
+        filesm = [{"id": str(uuid.uuid4()), "app_id": 1, "app_name": "vtodo", "owner": f"owner:{i % 5}",
+                   "filename": f"it's \\ :name {i} " + "x" * 200 + ".png", "content_type": "image/png", "size": 100, "status": "ready",
+                   "created_at": "2026-01-01T00:00:00.000000Z", "completed_at": "2026-01-01T00:00:01.000000Z"} for i in range(5000)]
+        expm = {"version": 1, "apps": export["apps"], "files": filesm, "sequence": export["sequence"]}
+        expmp = os.path.join(work, "export5000.json"); open(expmp, "w", encoding="utf-8").write(json.dumps(expm, ensure_ascii=False))
+        envm = dict(env, FAKE_CF_DB=d1m, FAKE_CF_LOG=logm)
+        r = subprocess.run(["node", "move/load.mjs", expmp, "--d1-id", "standin-id"], cwd=WORKER, env=envm, capture_output=True, text=True)
+        entriesm = [json.loads(x) for x in open(logm, encoding="utf-8").read().splitlines() if x.strip()]
+        base_idx = [i for i, e in enumerate(entriesm) if e["sql"].startswith("INSERT INTO move_back_baseline ")]
+        meta_idx = [i for i, e in enumerate(entriesm) if e["sql"].startswith("INSERT INTO move_back_baseline_meta ")]
+        ok("5,000-file baseline is written in multiple pieces of at most 50 KB",
+           r.returncode == 0 and len(base_idx) >= 2 and all(e["bytes"] <= 50000 for e in entriesm),
+           (r.returncode, r.stderr[:800], len(base_idx), max([e["bytes"] for e in entriesm] or [0])))
+        ok("baseline count/checksum row is written after all its pieces",
+           len(meta_idx) == 1 and bool(base_idx) and meta_idx[0] > max(base_idx),
+           (base_idx[-5:], meta_idx))
+        c = sqlite3.connect(d1m)
+        meta = c.execute("SELECT state, rows FROM move_back_baseline_meta").fetchall()
+        cnt = c.execute("SELECT COUNT(*) FROM move_back_baseline WHERE state='complete'").fetchone()[0]
+        c.close()
+        ok("5,000-file baseline has 5,001 digests and matching meta", meta == [("complete", 5001)] and cnt == 5001, (meta, cnt))
+
         # Fallback path: D1 refuses direct sqlite_sequence writes; explicit AUTOINCREMENT ids must set seq.
         d1b = os.path.join(work, "d1b.sqlite"); make_db(d1b)
         logb = os.path.join(work, "cfb.log"); open(logb, "w").close()

@@ -112,7 +112,7 @@ def main():
             c.close()
 
         # M9: so many new rows that their SQL is over what Linux takes in one argument: 128 KB, or 512 KB with 16 KB pages.
-        BULK = 2400
+        BULK = 5000
         c = sqlite3.connect(d1, timeout=20)
         try:
             app_id = c.execute("SELECT id FROM apps").fetchone()[0]
@@ -202,6 +202,27 @@ def main():
         old_spaces.delete(conflict_key)
         ok("test cleanup restored old Spaces before apply", old_keys() == before_old)
 
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], {**r2_env, "VUPLOAD_TEST_CUT_AFTER_PG": "1"}, check=False)
+        ok("cut after Postgres commit before baseline promotion leaves a pending baseline",
+           r.returncode != 0 and "before the pending baseline" in r.stderr and pg_ids() == {f["id"] for f in d1_rows()},
+           (r.returncode, r.stderr[:500]))
+        c = sqlite3.connect(d1, timeout=20)
+        try: pending_meta = c.execute("SELECT rows, checksum FROM move_back_baseline_meta WHERE state = 'pending'").fetchone()
+        finally: c.close()
+        c = sqlite3.connect(d1, timeout=20)
+        try: c.execute("DELETE FROM move_back_baseline_meta WHERE state = 'pending'"); c.commit()
+        finally: c.close()
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], r2_env, check=False)
+        ok("partial pending baseline without count/checksum is refused when complete conflicts",
+           r.returncode != 0 and "CONFLICT files" in r.stderr and "nothing written" in r.stderr
+           and pg_ids() == {f["id"] for f in d1_rows()}, (r.returncode, r.stderr[:500]))
+        c = sqlite3.connect(d1, timeout=20)
+        try: c.execute("INSERT INTO move_back_baseline_meta (state, rows, checksum) VALUES ('pending', ?, ?)", pending_meta); c.commit()
+        finally: c.close()
+        r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], r2_env, check=False)
+        ok("back after that cut accepts the pending baseline, changes nothing and promotes it",
+           r.returncode == 0 and "Back applied" in r.stdout and "add 0 files" in r.stdout and "update 0" in r.stdout
+           and "delete 0 old Postgres rows" in r.stdout and "copy 0 objects" in r.stdout, (r.returncode, r.stdout, r.stderr))
         r = node(["move/back.mjs", "--sqlite", d1, "--apply", *confirm], r2_env, check=False)
         ok("back apply succeeds and verifies", r.returncode == 0 and "Back applied" in r.stdout and "verified" in r.stdout, (r.returncode, r.stdout, r.stderr))
         after_pg = pg_ids(); after_old = old_keys(); after_r2 = r2_keys(); d1_files = d1_rows()

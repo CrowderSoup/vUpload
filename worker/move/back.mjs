@@ -4,7 +4,7 @@
 // Never deletes or overwrites an old Spaces object. Verifies rows and objects afterwards.
 // Usage: [DATABASE_URL SPACES_* R2_*] node worker/move/back.mjs --sqlite FILE | --d1-id ID [--dry-run | --apply]
 // Give the same --confirm-old-missing ids as open.mjs got: files the old server had lost before the move.
-import { confirmedOldMissing, die, openD1, psql, readArgs, readExport, requireClosed, sha256Hex, sourceStore, targetStore, together, sqlQuote } from "./lib.mjs";
+import { baselineDigest, baselineEntries, confirmedOldMissing, die, openD1, psql, readArgs, readExport, requireClosed, sha256Hex, sourceStore, targetStore, together, sqlQuote, writeBaseline } from "./lib.mjs";
 
 const { positional, flags } = readArgs();
 if (positional.length) die("usage: back.mjs --sqlite FILE | --d1-id ID [--dry-run | --apply]");
@@ -41,54 +41,65 @@ const APP_FIELDS = ["id", "name", "key_hash", "max_file_bytes", "max_owner_bytes
 const sameApp = (a, b) => sameAppJson(a, b);
 function sameAppJson(a, b) { return APP_FIELDS.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k])); }
 
-function readBaseline() {
-	let rows;
+function readBaselineState(state) {
+	let meta;
 	try {
-		rows = d1.query("SELECT snapshot FROM move_back_baseline WHERE id = 1 LIMIT 1");
+		meta = d1.query(`SELECT rows, checksum FROM move_back_baseline_meta WHERE state = '${state}'`);
 	} catch (e) {
-		die("cannot read move_back_baseline (apply the Worker's migrations before going back): " + (e?.message ?? e));
+		die("cannot read move_back_baseline_meta (apply the Worker's migrations before going back): " + (e?.message ?? e));
 	}
-	if (rows.length !== 1) die("no move snapshot baseline in D1; refusing to go back without one");
-	let snap;
-	try { snap = JSON.parse(rows[0].snapshot); } catch (e) { die("move snapshot baseline is not JSON; refusing"); }
-	if (!snap || !Array.isArray(snap.apps) || !Array.isArray(snap.files)) die("move snapshot baseline has an unexpected shape; refusing");
-	return snap;
+	if (!meta.length) return null;
+	const entries = d1.query(`SELECT kind, pk, row_no, digest FROM move_back_baseline WHERE state = '${state}' ORDER BY kind, row_no`);
+	if (entries.length !== Number(meta[0].rows)) die(`move snapshot ${state} baseline is incomplete; refusing to take a partial baseline as whole`);
+	const canonical = entries.map((r) => [r.kind, r.pk, Number(r.row_no), r.digest]);
+	const checksum = sha256Hex(Buffer.from(JSON.stringify(canonical)));
+	if (checksum !== meta[0].checksum) die(`move snapshot ${state} baseline checksum is wrong; refusing`);
+	const apps = new Map(), files = new Map();
+	for (const r of entries) {
+		if (r.kind === "apps") apps.set(String(r.pk), { row_no: Number(r.row_no), digest: r.digest });
+		else if (r.kind === "files") files.set(String(r.pk), { row_no: Number(r.row_no), digest: r.digest });
+		else die("move snapshot baseline has an unexpected kind; refusing");
+	}
+	return { state, apps, files };
 }
 
-function baselineRecord(state) {
-	const pick = (row, fields) => {
-		const out = {};
-		for (const k of fields) out[k] = row[k];
-		return out;
-	};
-	const apps = [...state.apps.values()].sort((a, b) => a.id - b.id).map((a) => pick(a, APP_FIELDS));
-	const files = [...state.files.values()].sort((x, y) => {
-		if (x.created_at !== y.created_at) return x.created_at < y.created_at ? -1 : 1;
-		return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
-	}).map((f) => ({ ...pick(f, FILE_FIELDS), app_name: f.app_name }));
-	return { apps, files };
+function readBaselines() {
+	const complete = readBaselineState("complete");
+	const pending = readBaselineState("pending");
+	if (!complete && !pending) die("no complete move snapshot baseline in D1; refusing to go back without one");
+	return { complete, pending };
 }
 
-function oldSideConflicts(pg, pgApps, pgFiles) {
-	const base = readBaseline();
-	const baseApps = new Map(base.apps.map((a) => [a.id, a]));
-	const baseFiles = new Map(base.files.map((f) => [f.id, f]));
+function oldSideConflicts(pg, base) {
 	const conflicts = [];
 	pg.apps.forEach((a, idx) => {
-		const b = baseApps.get(a.id);
-		if (!b || !sameApp(b, a)) conflicts.push(["apps", idx + 1]);
+		const b = base.apps.get(String(a.id));
+		if (!b || b.digest !== baselineDigest("apps", a)) conflicts.push(["apps", idx + 1]);
+		else if (b.row_no !== idx + 1) conflicts.push(["apps", idx + 1]);
 	});
-	base.apps.forEach((b, idx) => {
-		if (!pgApps.has(b.id)) conflicts.push(["apps", idx + 1]);
-	});
+	for (const [pk, b] of base.apps) {
+		if (!pg.apps.some((a) => String(a.id) === pk)) conflicts.push(["apps", b.row_no]);
+	}
 	pg.files.forEach((f, idx) => {
-		const b = baseFiles.get(f.id);
-		if (!b || !sameFile(b, f)) conflicts.push(["files", idx + 1]);
+		const b = base.files.get(String(f.id));
+		if (!b || b.digest !== baselineDigest("files", f)) conflicts.push(["files", idx + 1]);
+		else if (b.row_no !== idx + 1) conflicts.push(["files", idx + 1]);
 	});
-	base.files.forEach((b, idx) => {
-		if (!pgFiles.has(b.id)) conflicts.push(["files", idx + 1]);
-	});
+	for (const [pk, b] of base.files) {
+		if (!pg.files.some((f) => String(f.id) === pk)) conflicts.push(["files", b.row_no]);
+	}
 	return conflicts;
+}
+
+function promotePendingBaseline() {
+	d1.transaction(() => {
+		d1.exec("DELETE FROM move_back_baseline WHERE state = 'complete'");
+		d1.exec("DELETE FROM move_back_baseline_meta WHERE state = 'complete'");
+		d1.exec("INSERT INTO move_back_baseline (state, kind, pk, row_no, digest) SELECT 'complete', kind, pk, row_no, digest FROM move_back_baseline WHERE state = 'pending'");
+		d1.exec("INSERT INTO move_back_baseline_meta (state, rows, checksum) SELECT 'complete', rows, checksum FROM move_back_baseline_meta WHERE state = 'pending'");
+		d1.exec("DELETE FROM move_back_baseline WHERE state = 'pending'");
+		d1.exec("DELETE FROM move_back_baseline_meta WHERE state = 'pending'");
+	});
 }
 
 function stateSignature(apps, files, refs) {
@@ -119,7 +130,13 @@ async function plan() {
 	const pg = readExport(); validatePg(pg);
 	const pgApps = new Map(pg.apps.map((a) => [a.id, a]));
 	const pgFiles = new Map(pg.files.map((f) => [f.id, f]));
-	const oldConflicts = oldSideConflicts(pg, pgApps, pgFiles);
+	const baselines = readBaselines();
+	const completeConf = baselines.complete ? oldSideConflicts(pg, baselines.complete) : null;
+	const pendingConf = baselines.pending ? oldSideConflicts(pg, baselines.pending) : null;
+	let oldConflicts;
+	if (completeConf && completeConf.length === 0) oldConflicts = [];
+	else if (pendingConf && pendingConf.length === 0) oldConflicts = [];
+	else oldConflicts = (baselines.pending ? pendingConf : completeConf) || [];
 	if (oldConflicts.length) {
 		for (const [table, row] of oldConflicts) console.error(`CONFLICT ${table} row ${row}`);
 		die("old vUpload database changed since the move snapshot or last way back; nothing written");
@@ -216,6 +233,8 @@ await together(p.objectsToCopy, async (o) => {
 	}
 }
 
+// New baseline is pending before the Postgres commit; a cut in between is safe.
+writeBaseline(d1, "pending", [...p.cur.apps.values()], [...p.cur.files.values()]);
 // Apply old Postgres changes in one transaction (old objects are untouched).
 const stmts = [];
 for (const a of p.appsAdded) {
@@ -234,6 +253,10 @@ for (const c of p.changed) {
 for (const d of p.deleted) stmts.push(`DELETE FROM files WHERE id = ${sqlQuote(d.id)}::uuid`);
 if (p.appsAdded.length) stmts.push(`SELECT setval('apps_id_seq', GREATEST((SELECT last_value FROM apps_id_seq), (SELECT COALESCE(MAX(id), 0) FROM apps)), true)`);
 if (stmts.length) psql(`BEGIN;\n${stmts.join(";\n")};\nCOMMIT;`);
+if (process.env.VUPLOAD_TEST_CUT_AFTER_PG === "1") {
+	d1.close();
+	die("cut after Postgres commit before the pending baseline was promoted (test)");
+}
 
 // Verify afterwards: old Postgres rows match new D1; every R2 object is in Spaces identically;
 // every old Spaces object that existed before apply is still there.
@@ -284,15 +307,11 @@ if (problems.length) {
 	d1.close();
 	process.exit(1);
 }
-const baselineNow = baselineRecord(cur2);
 try {
-	d1.transaction(() => {
-		d1.exec("DELETE FROM move_back_baseline");
-		d1.exec(`INSERT INTO move_back_baseline (id, snapshot) VALUES (1, ${sqlQuote(JSON.stringify(baselineNow))})`);
-	});
+	promotePendingBaseline();
 } catch (e) {
 	d1.close();
-	die("old vUpload rows were updated, but the D1 move snapshot baseline could not be renewed: " + (e?.message ?? e));
+	die("old vUpload rows were updated and the pending baseline kept; promoting it failed: " + (e?.message ?? e));
 }
 console.log(`Back applied: ${summary}; verified ${pg2.files.length} files in old Postgres, ${checked} R2 objects in Spaces, ${p.oldKeys.size} old Spaces objects kept.`);
 d1.close();
