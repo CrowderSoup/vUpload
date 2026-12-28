@@ -65,6 +65,19 @@ stand-in only.
   night is the old one again: rotate it once more before anything can reach the new Worker.
 - `cloudflare_probe.mjs` is the short test-deployment-only probe below.
 
+## The door for `export_now.py`
+
+`POST /_load/export_now` with the header `x-loader-token` answers at once: `{"action":"ask"}` wants an export now (409 while one runs or
+vUpload isn't open), anything else says how it goes. Never what is in it. The key is compared in constant time; without it the address
+doesn't exist. It takes two things, both for the evening only:
+
+- the secret `LOADER_TOKEN`: `(umask 077; openssl rand -hex 32 > ~/.vupload-loader-token)`, then `wrangler secret put LOADER_TOKEN < ~/.vupload-loader-token`;
+- an address, because vUpload has none: deploy with `VUPLOAD_WORKERS_DEV=1`, at least some minutes before (a new workers.dev name answers 404 at
+  first). Everything else there needs an app's key or `INTERNAL_KEY`, as it does over the binding.
+
+**Afterwards**: deploy without `VUPLOAD_WORKERS_DEV`, look that the address is gone, and overwrite the secret with a random value that you keep nowhere
+(`openssl rand -hex 32 | wrangler secret put LOADER_TOKEN`). `python3 worker/dev/check_export_now.py` proves the door and the command.
+
 ## Addresses that upload directly from a browser today
 
 `vTodo`'s browser code (`vTodo-blood/static/attachments.js` + `apps/attachments/services.py`) is the
@@ -97,8 +110,9 @@ tested against Miniflare; use the probe on a test deployment.
 
 ## Nightly export and retention
 
-The Worker has two scheduled triggers: `*/15 * * * *` for the sweep and `0 3 * * *` (UTC) for the
-nightly export. Both internal routes (`/__internal/sweep` and `/__internal/export`) require
+The Worker has three scheduled triggers: `*/15 * * * *` for the sweep, `0 3 * * *` (UTC) for the
+nightly export, and `* * * * *` that only looks whether the operator asked for an export (`export_now.py`). Two exports never run
+together, whoever began them: the row in `export_job` is the lock, and one that was cut off holds it for 16 minutes at most. Both internal routes (`/__internal/sweep` and `/__internal/export`) require
 `INTERNAL_KEY`; when it is empty or wrong they answer 404 and the scheduled run fails.
 
 The export follows `vSuite-blood/common/backup/FORMAT.md`: one SQL `INSERT ... SELECT` copies apps,
@@ -135,6 +149,7 @@ Set with `wrangler secret put` / `bindings.secret()` (never text or committed fi
 - `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` — the scoped R2 token above (presigning).
 - `INTERNAL_KEY` — required secret for the cron's internal sweep call (`x-vupload-internal`);
   with it empty (or wrong) `/__internal/sweep` answers 404 and the cron fails.
+- `LOADER_TOKEN` — the key of the move, only for `export_now.py`; see "The door for `export_now.py`". Empty: no door.
 - `SENTRY_DSN` — optional GlitchTip project `vupload` DSN; sweep failures post one scrubbed error
   envelope with no request headers/bodies/keys/signed URLs.
 - `HEARTBEAT_SWEEP_URL` — optional GlitchTip heartbeat monitor URL pinged with POST after a
@@ -219,9 +234,12 @@ ones again. Nobody has used the new ones, so nothing is lost. After row 6 the wa
    owner usage/delete, and a scheduled sweep in the new Worker. Only now can new writes begin, and
    load/copy/verify refuse to run again.
 6. **Backup, before the names of vTodo and vHub move.** vUpload makes no export before its open marker, so this is
-   the first moment it can. Let the nightly export run once (its schedule is `0 3 * * *` UTC. For another moment, add a schedule in
-   `cloudflare.config.ts` and deploy it **at least 20 minutes ahead, before step 3**: one that was deployed 3 minutes ahead never
-   ran, with 15 and 20 it did. Choose a moment just after step 5, so that nobody waits for it; take it out again afterwards), switch `vupload` on in the
+   the first moment it can. Nobody waits for 03:00 UTC:
+   with `R2_ENDPOINT`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` set to a key that may read the new bucket,
+   `python3 worker/move/export_now.py --url https://vupload.<your subdomain>.workers.dev --token-file ~/.vupload-loader-token --bucket "$R2_BUCKET"`
+   asks the Worker for the nightly export. Its minute timer makes it (same program and same lock as every night), and the command waits
+   until it is published and passes `check_export.py`. Go on only when it says `export ok: vupload run=...`. It needs two things that are
+   there **before step 3** and gone after the evening ("The door for `export_now.py`", below). Then switch `vupload` on in the
    backup, and prove one backup: `vSuite-blood/common/backup/README.md`, "Switching an app on". vHub's photos are in this
    bucket, so vHub's own backup counts only together with this one.
 7. **After cutover:** keep old Postgres/Spaces read-only for the rollback window; revoke temporary

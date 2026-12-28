@@ -378,6 +378,53 @@ async function openState(env) {
 	return "open";
 }
 
+// --- The nightly export: by the timer, or now because the operator asked ---
+
+/** Longer than a timer may run (15 minutes). One that began before that was cut off, and the next takes over from it. */
+const EXPORT_MOST = 960_000;
+
+/** Every export goes through here, so that two never run together. `make` does the work. */
+async function exportOnce(env, make) {
+	const now = Date.now();
+	const mine = await env.DB.prepare("INSERT INTO export_job (id, state, started_ms) VALUES (1, 'running', ?1) ON CONFLICT (id) DO UPDATE SET state = 'running', asked = 0, started_ms = ?1, error = '' WHERE NOT (state = 'running' AND started_ms > ?2)").bind(now, now - EXPORT_MOST).run();
+	if (!mine.meta.changes) return console.log("vupload: an export is running already");
+	const ended = (state, error) => env.DB.prepare("UPDATE export_job SET state = ?, error = ? WHERE id = 1 AND started_ms = ?").bind(state, error, now).run();
+	try {
+		await make();
+		await ended("done", "");
+	} catch (e) {
+		try { await ended("failed", String(e?.message ?? e).slice(0, 200)); } catch {}
+		throw e;
+	}
+}
+
+const exportAsked = async (env) => (await env.DB.prepare("SELECT asked FROM export_job WHERE id = 1").first())?.asked === 1;
+
+/** The key of the move, compared in constant time. Without a proper one set there is no door. */
+async function moveKey(request, env) {
+	const want = String(env.LOADER_TOKEN ?? ""), got = request.headers.get("x-loader-token") ?? "";
+	if (want.length < 32 || !got) return false;
+	const digest = (s) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+	return crypto.subtle.timingSafeEqual(await digest(want), await digest(got));
+}
+
+/** POST /_load/export_now, for move/export_now.py: {"action":"ask"} wants an export now, and the minute timer makes it; anything else
+ * says how it goes. Never what is in it. Nothing without the key: then it is an address like any other that isn't there. */
+async function exportNow(request, env) {
+	if (!(await moveKey(request, env))) return null;
+	const say = (status, body) => new Response(JSON.stringify(body) + "\n", { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+	if (request.method !== "POST") return say(405, { error: "POST only" });
+	let ask = false;
+	try { ask = (await request.json())?.action === "ask"; } catch {}
+	if (ask) {
+		if ((await openState(env)) !== "open") return say(409, { error: "vUpload isn't open, and only an open app makes an export" });
+		const res = await env.DB.prepare("INSERT INTO export_job (id, asked) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET asked = 1 WHERE NOT (state = 'running' AND started_ms > ?)").bind(Date.now() - EXPORT_MOST).run();
+		if (!res.meta.changes) return say(409, { error: "an export is running" });
+	}
+	const job = await env.DB.prepare("SELECT asked, state, error FROM export_job WHERE id = 1").first();
+	return say(ask ? 202 : 200, job?.asked ? { state: "asked", error: "" } : { state: job?.state ?? "none", error: job?.error ?? "" });
+}
+
 async function handle(request, env, ctx) {
 	envSingleton = env;
 	const hooks = String(env.VUP_TEST_HOOKS ?? "") === "1";
@@ -386,6 +433,10 @@ async function handle(request, env, ctx) {
 	headers.set("x-vupload-now-us", String(Date.now() * 1000));
 	const url = new URL(request.url);
 	if (hooks && url.pathname.startsWith("/__internal/test/")) return testControl(request, url);
+	if (url.pathname === "/_load/export_now") {
+		const said = await exportNow(request, env);
+		if (said) return said;
+	}
 	if (url.pathname.startsWith("/v1/")) {
 		const st = await openState(env);
 		if (st !== "open") {
@@ -426,11 +477,13 @@ export default {
 	async scheduled(event, env, ctx) {
 		envSingleton = env;
 		const cron = String(event.cron ?? "");
-		const job = cron && !cron.startsWith("*/15") ? "export" : "sweep";
+		// Every minute only to see whether the operator asked for an export.
+		const minute = cron === "* * * * *";
+		const job = minute || (cron && !cron.startsWith("*/15")) ? "export" : "sweep";
 		const nowMs = event.scheduledTime ? new Date(event.scheduledTime).getTime() : Date.now();
 		const nowSec = Math.floor(nowMs / 1000);
 		const nowUs = nowSec * 1000000;
-		try {
+		const work = async () => {
 			const res = await app.fetch(new Request(`http://vupload.internal/__internal/${job}`, {
 				method: "POST",
 				headers: {
@@ -444,6 +497,11 @@ export default {
 				try { detail = (await res.text()).slice(0, 200); } catch {}
 				throw new Error(`${job} failed with HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
 			}
+		};
+		try {
+			if (job === "export" && (await openState(env)) !== "open") return;
+			if (minute && !(await exportAsked(env))) return;
+			await (job === "export" ? exportOnce(env, work) : work());
 			if (job === "sweep") await postHeartbeat(env);
 		} catch (e) {
 			console.error(`vupload ${job} failed:`, e?.message ?? e);
