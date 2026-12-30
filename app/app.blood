@@ -1,0 +1,8 @@
+/// vUpload Worker entry: zero-import step-based request machine.
+namespace vupload
+
+pub fn start_request(req: cf.Request) -> Machine { machine_start(req) }
+
+pub fn step_request(mut m: Machine, req_id: u32, status: u32, body: [u8]) -> web.worker.Response {
+    machine_step(mut m, req_id, status, body)
+}

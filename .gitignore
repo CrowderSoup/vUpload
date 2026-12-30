@@ -1,2 +1,11 @@
-.kamal/secrets
-/vupload
+node_modules/
+build/
+.cf/
+.wrangler/
+.blood/
+*.env
+!*.env.example
+!*.env.sample
+__pycache__/
+*.pyc
+.DS_Store

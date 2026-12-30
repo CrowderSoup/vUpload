@@ -1,0 +1,417 @@
+// vUpload's Worker entry: zero-import blood-web step-based app plus AWS SigV4 presigned URLs
+// (clients PUT/GET R2 directly; the Worker never sends those URLs itself) and scheduled sweep.
+// No public route or hostname is configured.
+import { createApp } from "./build/worker.js";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const counters = { r2Read: 0, r2Head: 0, r2DeleteCalls: 0, r2DeleteKeys: 0, d1Statements: 0 };
+const gates = new Map();
+const faults = new Map();
+
+function sweepSqlKind(sql) {
+	if (sql.includes("/* sweep-due */")) return "sweep-due";
+	if (sql.includes("/* sweep-claim */")) return "sweep-claim";
+	if (sql.includes("/* sweep-recheck */")) return "sweep-recheck";
+	return "";
+}
+function takeFault(name) {
+	const n = faults.get(name) ?? 0;
+	if (n <= 0) return false;
+	if (n === 1) faults.delete(name); else faults.set(name, n - 1);
+	return true;
+}
+function wrapStatement(stmt, sql = "", rawDB = null) {
+	const kind = sweepSqlKind(sql);
+	async function exec(target, prop, args) {
+		if (kind) {
+			if (takeFault(kind + "-empty")) return { success: true, results: [], meta: {} };
+			if (takeFault(kind + "-error")) throw new Error("forced " + kind + " error");
+			if (takeFault(kind + "-all")) {
+				const res = await target[prop](...args);
+				const all = await rawDB.prepare("SELECT a.name || '/' || f.id AS file_key FROM files f JOIN apps a ON a.id = f.app_id").all();
+				const have = new Set((res.results || []).map((r) => r.file_key));
+				const extra = (all.results || []).filter((r) => !have.has(r.file_key));
+				return { ...res, results: [...(res.results || []), ...extra] };
+			}
+		}
+		return target[prop](...args);
+	}
+	return new Proxy(stmt, {
+		get(target, prop) {
+			if (prop === "bind") return (...args) => wrapStatement(target.bind(...args), sql, rawDB);
+			if (prop === "run" || prop === "all") {
+				return (...args) => { counters.d1Statements += 1; return exec(target, prop, args); };
+			}
+			if (prop === "raw") {
+				return async (...args) => {
+					counters.d1Statements += 1;
+					if (kind) {
+						if (takeFault(kind + "-empty")) return [];
+						if (takeFault(kind + "-error")) throw new Error("forced " + kind + " error");
+						if (takeFault(kind + "-all")) {
+							const res = await target.raw(...args);
+							const header = res[0] || [];
+							const all = await rawDB.prepare("SELECT a.name || '/' || f.id AS file_key FROM files f JOIN apps a ON a.id = f.app_id").raw({ columnNames: true });
+							const ah = all[0] || [];
+							const ai = ah.indexOf("file_key");
+							const hi = header.indexOf("file_key");
+							const have = new Set(res.slice(1).map((r) => r[hi]));
+							const extra = all.slice(1).filter((r) => !have.has(r[ai])).map((r) => header.map((h) => r[ah.indexOf(h)]));
+							return [header, ...res.slice(1), ...extra];
+						}
+					}
+					return target.raw(...args);
+				};
+			}
+			if (prop === "first" || prop === "exec") {
+				return (...args) => { counters.d1Statements += 1; return target[prop](...args); };
+			}
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+}
+function targetFiles(files) {
+	if (!files) return files;
+	return new Proxy(files, {
+		get(target, prop) {
+			if (prop === "head") return async (key) => {
+				counters.r2Head += 1;
+				return target.head(key);
+			};
+			if (prop === "put") return async (key, value, opts) => {
+				if (String(key).startsWith("exports/") && takeFault("export-put-error")) throw new Error("forced export put failure");
+				return target.put(key, value, opts);
+			};
+			if (prop === "get") return async (key, opts) => {
+				counters.r2Read += 1;
+				if (String(key).startsWith("exports/") && takeFault("export-get-error")) throw new Error("forced export get failure");
+				const obj = await target.get(key, opts);
+				if (!obj) return obj;
+				if (String(key).startsWith("exports/") && takeFault("export-readback-corrupt")) {
+					const bytes = new Uint8Array(await obj.arrayBuffer());
+					if (bytes.length) bytes[0] ^= 1;
+					return { key: obj.key, etag: obj.etag, httpMetadata: obj.httpMetadata, size: obj.size, uploaded: obj.uploaded, arrayBuffer: async () => bytes.buffer };
+				}
+				if (String(key).startsWith("exports/") && takeFault("export-readback-missing")) return null;
+				return obj;
+			};
+			if (prop === "delete") return async (keyOrKeys) => {
+				if (Array.isArray(keyOrKeys)) {
+					counters.r2DeleteCalls += 1;
+					counters.r2DeleteKeys += keyOrKeys.length;
+					if (takeFault("delete-many")) throw new Error("forced r2 delete failure");
+				} else {
+					counters.r2DeleteCalls += 1;
+					counters.r2DeleteKeys += 1;
+					if (String(keyOrKeys).startsWith("exports/") && takeFault("export-delete-error")) throw new Error("forced export delete failure");
+				}
+				return target.delete(keyOrKeys);
+			};
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+}
+function instrumentEnv(env) {
+	if (!env.DB) return env;
+	const db = new Proxy(env.DB, {
+		get(target, prop) {
+			if (prop === "prepare") return (sql) => wrapStatement(target.prepare(sql), sql, target);
+			if (prop === "batch") return (stmts) => { counters.d1Statements += 1; return target.batch(stmts); };
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+	const files = targetFiles(env.FILES);
+	return new Proxy(env, {
+		get(target, prop) {
+			if (prop === "DB") return db;
+			if (prop === "FILES") return files;
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
+		},
+	});
+}
+function testControl(request, url) {
+	const p = url.pathname;
+	if (p === "/__internal/test/counters") {
+		return new Response(JSON.stringify(counters), { headers: { "content-type": "application/json" } });
+	}
+	if (p === "/__internal/test/reset") {
+		for (const k of Object.keys(counters)) counters[k] = 0;
+		return new Response("ok");
+	}
+	if (p === "/__internal/test/fault") {
+		const name = url.searchParams.get("name") ?? "";
+		const count = Number(url.searchParams.get("count") ?? 1);
+		if (count > 0) faults.set(name, count); else faults.delete(name);
+		return new Response("ok");
+	}
+	if (p === "/__internal/test/gate") {
+		const point = url.searchParams.get("point") ?? "";
+		const action = url.searchParams.get("action") ?? "status";
+		const gate = gates.get(point);
+		if (action === "hold") {
+			gates.set(point, { mode: "hold", arrived: 0, waiters: [] });
+			return new Response(JSON.stringify({ point, mode: "hold" }), { headers: { "content-type": "application/json" } });
+		}
+		if (action === "pass") {
+			gates.delete(point);
+			if (gate) { gate.mode = "pass"; for (const r of gate.waiters) r(); gate.waiters = []; }
+			return new Response("ok");
+		}
+		if (action === "release") {
+			if (gate) { gate.mode = "pass"; for (const r of gate.waiters) r(); gate.waiters = []; }
+			return new Response("ok");
+		}
+		return new Response(JSON.stringify({ point, arrived: gate?.arrived ?? 0, held: gate?.mode === "hold" }), { headers: { "content-type": "application/json" } });
+	}
+	return new Response("not found", { status: 404 });
+}
+
+const encAws = (v) =>
+	encodeURIComponent(String(v)).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+async function hmac(key, text) {
+	const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	return new Uint8Array(await crypto.subtle.sign("HMAC", k, typeof text === "string" ? enc.encode(text) : text));
+}
+async function sha256hex(text) {
+	const d = await crypto.subtle.digest("SHA-256", enc.encode(text));
+	return hex(d);
+}
+
+async function presign(payload, env) {
+	const endpoint = String(env.R2_ENDPOINT || "").replace(/\/+$/, "");
+	const bucket = String(env.R2_BUCKET || "");
+	if (!endpoint || !bucket) throw new Error("R2_ENDPOINT/R2_BUCKET not configured");
+	const key = String(payload.key || "");
+	const method = String(payload.method || "GET").toUpperCase();
+	const ttl = Math.max(1, Math.trunc(Number(payload.ttl) || 300));
+	const path = "/" + encodeURIComponent(bucket) + "/" + key.split("/").map((s) => encodeURIComponent(s)).join("/");
+	const url = new URL(endpoint + path);
+	const now = Math.floor(Date.now() / 1000);
+	const amzDate = new Date(now * 1000).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+	const date = amzDate.slice(0, 8);
+	const region = String(env.R2_REGION || "auto");
+	const accessKey = String(env.R2_ACCESS_KEY_ID || "");
+	const secretKey = String(env.R2_SECRET_ACCESS_KEY || "");
+	if (!accessKey || !secretKey) throw new Error("R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY not configured");
+	const headers = { host: url.host };
+	const names = ["host"];
+	if (method === "PUT") {
+		headers["content-type"] = String(payload.content_type || "application/octet-stream");
+		headers["content-length"] = String(Math.trunc(Number(payload.content_length) || 0));
+		names.push("content-type", "content-length");
+	}
+	names.sort();
+	const signedHeaders = names.join(";");
+	const canonicalHeaders = names.map((n) => `${n}:${String(headers[n]).trim().replace(/ +/g, " ")}\n`).join("");
+	const params = [
+		["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+		["X-Amz-Credential", `${accessKey}/${date}/${region}/s3/aws4_request`],
+		["X-Amz-Date", amzDate],
+		["X-Amz-Expires", String(ttl)],
+		["X-Amz-SignedHeaders", signedHeaders],
+	];
+	if (payload.response_content_type) params.push(["response-content-type", String(payload.response_content_type)]);
+	if (payload.response_content_disposition) params.push(["response-content-disposition", String(payload.response_content_disposition)]);
+	if (payload.response_cache_control) params.push(["response-cache-control", String(payload.response_cache_control)]);
+	const encoded = params.map(([k, v]) => [encAws(k), encAws(v)]);
+	encoded.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+	const canonicalQuery = encoded.map(([k, v]) => `${k}=${v}`).join("&");
+	const canonicalRequest = [method, url.pathname, canonicalQuery, canonicalHeaders, signedHeaders, "UNSIGNED-PAYLOAD"].join("\n");
+	const scope = `${date}/${region}/s3/aws4_request`;
+	const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, await sha256hex(canonicalRequest)].join("\n");
+	let signingKey = await hmac(enc.encode("AWS4" + secretKey), date);
+	signingKey = await hmac(signingKey, region);
+	signingKey = await hmac(signingKey, "s3");
+	signingKey = await hmac(signingKey, "aws4_request");
+	const signature = hex(await hmac(signingKey, stringToSign));
+	return `${url.origin}${url.pathname}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+const appFetch = createApp({
+	maxSteps: 4096,
+	onCall: async (action, env) => {
+		if (action.target === "presign") {
+			try {
+				const url = await presign(JSON.parse(dec.decode(action.body) || "{}"), env);
+				return { status: 200, body: enc.encode(JSON.stringify({ url })) };
+			} catch (e) {
+				return { status: 500, body: enc.encode(String(e?.message ?? e)) };
+			}
+		}
+		if (action.target === "pause") {
+			const gate = gates.get(action.op);
+			if (!gate || gate.mode !== "hold") return { status: 204, body: new Uint8Array(0) };
+			gate.arrived += 1;
+			while (gates.get(action.op) === gate && gate.mode === "hold") await new Promise((resolve) => setTimeout(resolve, 10));
+			return { status: 204, body: new Uint8Array(0) };
+		}
+		return { status: 400, body: enc.encode(`unhandled call ${action.target}.${action.op}`) };
+	},
+});
+
+async function postHeartbeat(env) {
+	const url = env.HEARTBEAT_SWEEP_URL;
+	if (!url) return;
+	try {
+		const res = await fetch(url, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000) });
+		if (res.status >= 300) console.error("vupload sweep heartbeat answered", res.status);
+	} catch (e) {
+		console.error("vupload sweep heartbeat failed:", e?.name ?? "Error");
+	}
+}
+
+function stackFrames(stack) {
+	if (!stack) return [];
+	const frames = [];
+	for (const line of String(stack).split("\n").slice(1, 20)) {
+		const m = /^\s*at\s+(?:(.*?)\s+\()?(.*?):(\d+):(\d+)\)?$/.exec(line);
+		if (m) frames.push({ function: m[1] || "<anonymous>", filename: m[2], lineno: Number(m[3]), colno: Number(m[4]), in_app: false });
+	}
+	return frames.reverse();
+}
+
+// Sentry/GlitchTip envelope: one error event, never request headers, bodies, keys or signed URLs.
+async function reportGlitchTip(env, err, tags = {}) {
+	const dsn = env.SENTRY_DSN;
+	if (!dsn) return;
+	try {
+		const u = new URL(dsn);
+		const key = decodeURIComponent(u.username || "");
+		const project = u.pathname.replace(/^\/+/, "").split("/")[0];
+		if (!key || !project) throw new Error("invalid SENTRY_DSN");
+		const endpoint = `${u.protocol}//${u.host}/api/${project}/envelope/`;
+		const eventId = crypto.randomUUID().replaceAll("-", "");
+		const message = String(err?.message ?? err ?? "sweep failed");
+		const event = {
+			event_id: eventId,
+			timestamp: Date.now() / 1000,
+			platform: "javascript",
+			level: "error",
+			logger: "vupload",
+			environment: env.SENTRY_ENVIRONMENT || "production",
+			...(env.SENTRY_RELEASE ? { release: env.SENTRY_RELEASE } : {}),
+			server_name: "vupload",
+			message: { formatted: message },
+			exception: {
+				values: [{
+					type: err?.name || "Error",
+					value: message,
+					...(err?.stack ? { stacktrace: { frames: stackFrames(err.stack) } } : {}),
+				}],
+			},
+			tags: { service: "vupload", ...tags },
+			sdk: { name: "vupload-worker", version: "0.1.0" },
+		};
+		const envelope = [
+			JSON.stringify({ event_id: eventId, sent_at: new Date().toISOString() }),
+			JSON.stringify({ type: "event" }),
+			JSON.stringify(event),
+		].join("\n") + "\n";
+		const res = await fetch(endpoint, {
+			method: "POST",
+			redirect: "manual",
+			headers: {
+				"content-type": "application/x-sentry-envelope",
+				"x-sentry-auth": `Sentry sentry_version=7, sentry_client=vupload-worker/0.1, sentry_key=${key}`,
+			},
+			body: envelope,
+			signal: AbortSignal.timeout(5000),
+		});
+		if (res.status >= 300) console.error("vupload glitchtip report answered", res.status);
+	} catch (e) {
+		console.error("vupload glitchtip report failed:", e?.name ?? "Error");
+	}
+}
+
+function cleanHeaders(headers) {
+	const h = new Headers(headers);
+	for (const name of [...h.keys()]) if (name.toLowerCase().startsWith("x-vupload-")) h.delete(name);
+	return h;
+}
+
+async function openState(env) {
+	if (!env.DB) return "unopened";
+	const row = await env.DB.prepare("SELECT opened_at, closed_at FROM move_guard WHERE id = 1 LIMIT 1").first();
+	if (!row || !row.opened_at) return "unopened";
+	if (row.closed_at) return "closed";
+	return "open";
+}
+
+async function handle(request, env, ctx) {
+	const hooks = String(env.VUP_TEST_HOOKS ?? "") === "1";
+	const headers = cleanHeaders(request.headers);
+	headers.set("x-vupload-now", String(Math.floor(Date.now() / 1000)));
+	headers.set("x-vupload-now-us", String(Date.now() * 1000));
+	if (hooks) headers.set("x-vupload-hooks", "1");
+	const url = new URL(request.url);
+	if (hooks && url.pathname.startsWith("/__internal/test/")) return testControl(request, url);
+	if (url.pathname.startsWith("/v1/")) {
+		const st = await openState(env);
+		if (st !== "open") {
+			return new Response(JSON.stringify({ error: { code: "unavailable", message: st === "closed" ? "vUpload is closed" : "vUpload is not open yet" } }) + "\n", {
+				status: 503,
+				headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
+			});
+		}
+	}
+	const knownMethod = request.method === "GET" || request.method === "HEAD" || request.method === "POST" || request.method === "PUT" || request.method === "PATCH" || request.method === "DELETE";
+	if (!knownMethod) {
+		return new Response(JSON.stringify({ error: { code: "not_found", message: "no such endpoint" } }) + "\n", {
+			status: 404,
+			headers: { "content-type": "application/json", "cache-control": "no-store" },
+		});
+	}
+	let response;
+	try {
+		const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+		const appEnv = hooks ? instrumentEnv(env) : env;
+		response = await appFetch(new Request(url, { method: request.method, headers, body }), appEnv, ctx);
+	} catch (e) {
+		console.error("vupload: request failed:", e?.stack ?? e);
+		return new Response(JSON.stringify({ error: { code: "internal", message: "internal error" } }) + "\n", {
+			status: 500,
+			headers: { "content-type": "application/json", "cache-control": "no-store" },
+		});
+	}
+	const out = new Headers(response.headers);
+	if (response.status === 204 || response.status === 304) return new Response(null, { status: response.status, headers: out });
+	return new Response(response.body, { status: response.status, headers: out });
+}
+
+export default {
+	async fetch(request, env, ctx) {
+		return handle(request, env, ctx);
+	},
+	async scheduled(event, env, ctx) {
+		const hooks = String(env.VUP_TEST_HOOKS ?? "") === "1";
+		const nowMs = event.scheduledTime ? new Date(event.scheduledTime).getTime() : Date.now();
+		const nowSec = Math.floor(nowMs / 1000);
+		const nowUs = nowSec * 1000000;
+		const headers = {
+			"x-vupload-internal": String(env.INTERNAL_KEY ?? ""),
+			"x-vupload-now": String(nowSec),
+			"x-vupload-now-us": String(nowUs),
+			...(hooks ? { "x-vupload-hooks": "1" } : {}),
+		};
+		try {
+			const res = await appFetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers }), hooks ? instrumentEnv(env) : env, ctx);
+			if (!res.ok) {
+				let detail = "";
+				try { detail = (await res.text()).slice(0, 200); } catch {}
+				throw new Error(`sweep failed with HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+			}
+			await postHeartbeat(env);
+		} catch (e) {
+			console.error("vupload sweep failed:", e?.message ?? e);
+			await reportGlitchTip(env, e, { job: "sweep" });
+			throw e;
+		}
+	},
+};

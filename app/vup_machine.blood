@@ -1,0 +1,824 @@
+/// Zero-import step-based state machine for all vUpload endpoints.
+/// Every host interaction (D1, R2, Crypto, Vars, Wait, Presign, Pause) is returned as a
+/// `web.worker.Response.Call` action and resumed via `bw_http_resume` on one shared WASM instance.
+namespace vupload
+
+pub enum Route {
+    CreateUpload { body: str },
+    GetFile { raw_id: str },
+    DownloadUrl { raw_id: str, disp_q: str },
+    CompleteUpload { raw_id: str },
+    DeleteFile { raw_id: str },
+    Usage { raw_owner: str },
+    DeleteOwner { raw_owner: str },
+}
+
+pub enum AfterLock {
+    Complete { app: App, file_id: str, now: i64 },
+    Delete { app: App, file_id: str, now: i64 },
+}
+
+pub enum State {
+    Init { req: cf.Request },
+    Done,
+    Healthz,
+    Auth { route: Route, now: i64 },
+    GetFile { app: App },
+    Usage { app: App },
+    DownloadLookup { app: App, disp_q: str, now: i64 },
+    DownloadPresign { disp: str, expires: i64 },
+    CreatePause { app: App, body: UploadReq, filename: str, ctype: str, now: i64 },
+    CreateRand { app: App, body: UploadReq, filename: str, ctype: str, now: i64 },
+    CreateInsert { app: App, body: UploadReq, filename: str, ctype: str, id: str, now: i64, created: str },
+    CreatePresign { file: FileRow, ctype: str, expires: i64 },
+    CreateRollback { reply: cf.Response },
+    // Lock acquisition sub-machine (shared by Complete and Delete)
+    PreLockLookup { after: AfterLock },
+    LockRand { file_id: str, now: i64, after: AfterLock },
+    LockExpire { file_id: str, token: str, now: i64, attempt: u64, after: AfterLock },
+    LockInsert { file_id: str, token: str, now: i64, attempt: u64, after: AfterLock },
+    LockWait { file_id: str, token: str, now: i64, attempt: u64, after: AfterLock },
+    ReleaseLock { file_id: str, token: str, reply: cf.Response },
+    // Complete sub-machine
+    CompleteLookup { app: App, file_id: str, token: str, now: i64 },
+    CompletePauseLocked { file: FileRow, token: str, now: i64 },
+    CompleteHead { file: FileRow, token: str, now: i64 },
+    CompleteCheck { file: FileRow, token: str, now: i64, reader: Reader, need_idx: u64 },
+    CompleteRejectPauseBefore { file: FileRow, token: str, reason: str },
+    CompleteRejectR2 { file: FileRow, token: str, reason: str },
+    CompleteRejectPauseAfter { file: FileRow, token: str, reason: str },
+    CompleteRejectDb { file: FileRow, token: str, reason: str },
+    CompletePauseMark { file: FileRow, token: str, now: i64 },
+    CompleteMark { file: FileRow, token: str, done_at: str },
+    CompleteMarkReload { file_id: str, token: str },
+    // Delete single file sub-machine
+    DeleteLookup { app: App, file_id: str, token: str },
+    DeletePauseLocked { file: FileRow, token: str },
+    DeleteMark { file: FileRow, token: str },
+    DeleteR2 { file: FileRow, token: str },
+    DeleteRestore { file_id: str, token: str, reply: cf.Response },
+    DeletePauseAfterObj { file: FileRow, token: str },
+    DeleteDb { file_id: str, token: str },
+    // Delete owner sub-machine
+    OwnerRand { app: App, owner: str, now: i64 },
+    OwnerPauseLocked { app: App, owner: str, token: str, now: i64, deleted: i64 },
+    OwnerClaim { app: App, owner: str, token: str, now: i64, deleted: i64 },
+    OwnerDeleteR2 { app: App, owner: str, token: str, now: i64, deleted: i64, n_batch: i64 },
+    OwnerPauseAfterObj { app: App, owner: str, token: str, now: i64, deleted: i64, n_batch: i64 },
+    OwnerDeleteDb { app: App, owner: str, token: str, now: i64, deleted: i64, n_batch: i64 },
+    UnlockToken { token: str, reply: cf.Response },
+    // Sweep sub-machine
+    SweepAuth { got: str, now: i64 },
+    SweepDue { now: i64 },
+    SweepRand { now: i64, due: i64 },
+    SweepClaim { now: i64, due: i64, token: str, deleted: i64, planned: i64 },
+    SweepPauseLocked { now: i64, due: i64, token: str, deleted: i64, planned: i64, keys: Vec<str> },
+    SweepRecheck { now: i64, due: i64, token: str, deleted: i64, planned: i64, keys: Vec<str> },
+    SweepDeleteR2 { now: i64, due: i64, token: str, deleted: i64, planned: i64, rows: Vec<cf.Row>, n_batch: i64 },
+    SweepPauseAfterObj { now: i64, due: i64, token: str, deleted: i64, planned: i64 },
+    SweepRestore { rows: Vec<cf.Row>, idx: u64, token: str, unlock: bool, reply: cf.Response },
+}
+
+pub struct Machine {
+    pub state: State
+    pub hooks: bool = false
+    pub pending_out: Vec<u8> = []
+}
+
+pub fn machine_start(req: cf.Request) -> Machine {
+    let hooks = (req.header("x-vupload-hooks") ?? "") == "1"
+    Machine { state: State.Init { req: req.clone() }, hooks, pending_out: [] }
+}
+
+fn reply_done(mut m: Machine, res: cf.Response) -> web.worker.Response {
+    m.state = State.Done
+    res.action()
+}
+
+fn pause_action(point: str) -> web.worker.Response {
+    cf.call(1u32, "pause", point, [], [])
+}
+
+fn db_query(sql: str, params: Vec<cf.Value>) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", sql, params)
+}
+
+fn db_run(sql: str, params: Vec<cf.Value>) -> web.worker.Response {
+    cf.d1_run(1u32, "DB", sql, params)
+}
+
+fn get_file_query(app_id: i64, id: str) -> web.worker.Response {
+    db_query("SELECT ${FILE_COLS} FROM files f JOIN apps a ON a.id = f.app_id WHERE f.id = ? AND f.app_id = ?", [text(id), int(app_id)])
+}
+
+fn start_release_lock(mut m: Machine, file_id: str, token: str, reply: cf.Response) -> web.worker.Response {
+    m.state = State.ReleaseLock { file_id: file_id.clone(), token: token.clone(), reply: reply.clone() }
+    db_run("DELETE FROM file_locks WHERE file_id = ? AND token = ?", [text(file_id), text(token)])
+}
+
+fn start_unlock_token(mut m: Machine, token: str, reply: cf.Response) -> web.worker.Response {
+    m.state = State.UnlockToken { token: token.clone(), reply: reply.clone() }
+    db_run("DELETE FROM file_locks WHERE token = ?", [text(token)])
+}
+
+fn start_sweep_restore(mut m: Machine, rows: Vec<cf.Row>, idx: u64, token: str, unlock: bool, reply: cf.Response) -> web.worker.Response {
+    if idx >= rows.len() {
+        if unlock { return start_unlock_token(mut m, token, reply) }
+        return reply_done(mut m, reply)
+    }
+    let r = rows[idx].clone()
+    m.state = State.SweepRestore { rows: rows.clone(), idx: idx + 1, token: token.clone(), unlock, reply: reply.clone() }
+    db_run("INSERT OR REPLACE INTO files (id, app_id, owner, filename, content_type, size, status, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)", [
+        text(r.text("id")), int(r.int("app_id")), text(r.text("owner")),
+        text(r.text("filename")), text(r.text("content_type")), int(r.int("size")),
+        text(r.text("created_at")),
+    ])
+}
+
+fn start_route_init(mut m: Machine, req: cf.Request) -> web.worker.Response {
+    let p = cf.Request.path(req.clone())
+    if has_bad_escape(p.clone()) { return reply_done(mut m, bad_escape_response()) }
+    let cleaned = clean_path(p.clone())
+    if cleaned != p {
+        let q = req.query_string()
+        let loc: str = if q.len() > 0 { "${cleaned}?${q}" } else { cleaned }
+        return reply_done(mut m, clean_redirect(loc))
+    }
+    let meth = req.method.clone()
+    let is_get: bool = meth == "GET" || meth == "HEAD"
+    let now = now_of(req.clone())
+    if is_get && p == "/healthz" {
+        m.state = State.Healthz
+        return db_query("SELECT 1", [])
+    }
+    if meth == "POST" && p == "/__internal/sweep" {
+        let got = req.header("x-vupload-internal") ?? ""
+        if got.len() == 0 { return reply_done(mut m, err_response(404, "not_found", "no such endpoint")) }
+        m.state = State.SweepAuth { got, now }
+        return cf.var_get(1u32, "INTERNAL_KEY")
+    }
+    // Check known /v1/* route patterns before auth (matches Go behavior)
+    let route_opt: Option<Route> = if meth == "POST" && p == "/v1/uploads" {
+        .Some(Route.CreateUpload { body: req.text() })
+    } else if is_get && p.starts_with("/v1/files/") {
+        let rest = p[10..].clone()
+        if rest.ends_with("/complete") {
+            .None
+        } else if rest.ends_with("/url") {
+            let raw_id = rest[0..rest.len() - 4].clone()
+            if raw_id.len() > 0 && !raw_id.contains("/") && route_seg(raw_id.clone()) {
+                .Some(Route.DownloadUrl { raw_id, disp_q: req.query("disposition") ?? "" })
+            } else { .None }
+        } else if !rest.contains("/") && rest.len() > 0 && route_seg(rest.clone()) {
+            .Some(Route.GetFile { raw_id: rest })
+        } else { .None }
+    } else if meth == "DELETE" && p.starts_with("/v1/files/") {
+        let rest = p[10..].clone()
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { .Some(Route.DeleteFile { raw_id: rest }) } else { .None }
+    } else if meth == "POST" && p.starts_with("/v1/files/") && p.ends_with("/complete") {
+        let rest = p[10..p.len() - 9].clone()
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { .Some(Route.CompleteUpload { raw_id: rest }) } else { .None }
+    } else if is_get && p.starts_with("/v1/owners/") && p.ends_with("/usage") {
+        let rest = p[11..p.len() - 6].clone()
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { .Some(Route.Usage { raw_owner: rest }) } else { .None }
+    } else if meth == "DELETE" && p.starts_with("/v1/owners/") {
+        let rest = p[11..].clone()
+        if rest.len() > 0 && !rest.contains("/") && route_seg(rest.clone()) { .Some(Route.DeleteOwner { raw_owner: rest }) } else { .None }
+    } else {
+        .None
+    }
+    let .Some(route) = route_opt else {
+        return reply_done(mut m, err_response(404, "not_found", "no such endpoint"))
+    }
+    let auth = req.header("authorization") ?? ""
+    if !auth.starts_with("Bearer ") || auth.len() <= 7 {
+        return reply_done(mut m, err_response(401, "unauthorized", "missing app key"))
+    }
+    let key = auth[7..].clone()
+    if key.len() == 0 { return reply_done(mut m, err_response(401, "unauthorized", "missing app key")) }
+    let key_hash = sha256_hex_str(key)
+    m.state = State.Auth { route, now }
+    db_query("SELECT id, name, max_file_bytes, max_owner_bytes, allowed_types FROM apps WHERE key_hash = ?", [text(key_hash)])
+}
+
+fn dispatch_authed(mut m: Machine, app: App, route: Route, now: i64) -> web.worker.Response {
+    match route {
+        .CreateUpload { body } => {
+            let req_json = match parse_upload_req(body) {
+                .Ok(v) => v,
+                .Err(msg) => return reply_done(mut m, err_response(400, "invalid_request", msg)),
+            }
+            if !valid_owner(req_json.owner.clone()) {
+                return reply_done(mut m, err_response(400, "invalid_request", "owner must be 1–200 characters of A–Z a–z 0–9 : . _ @ -"))
+            }
+            let filename = clean_filename(req_json.filename.clone())
+            if filename.len() == 0 { return reply_done(mut m, err_response(400, "invalid_request", "filename is required")) }
+            if !req_json.has_size || req_json.size < 0 {
+                return reply_done(mut m, err_response(400, "invalid_request", "size is required and must be ≥ 0"))
+            }
+            let ctype = normalize_type(req_json.content_type.clone())
+            if !app_allows(app.clone(), ctype.clone()) {
+                return reply_done(mut m, err_response(415, "unsupported_type", "${quoted(ctype)} is not an allowed type"))
+            }
+            if req_json.size > app.max_file_bytes {
+                return reply_done(mut m, err_response(413, "file_too_large", "files are limited to ${app.max_file_bytes} bytes"))
+            }
+            if m.hooks {
+                m.state = State.CreatePause { app: app.clone(), body: req_json, filename, ctype, now }
+                return pause_action("create.before_insert")
+            }
+            m.state = State.CreateRand { app: app.clone(), body: req_json, filename, ctype, now }
+            cf.crypto_random(1u32, 16)
+        }
+        .GetFile { raw_id } => {
+            let .Some(id) = valid_file_id(cf.url_decode(raw_id, false)) else {
+                return reply_done(mut m, err_response(404, "not_found", "no such file"))
+            }
+            m.state = State.GetFile { app: app.clone() }
+            get_file_query(app.id, id)
+        }
+        .DownloadUrl { raw_id, disp_q } => {
+            let .Some(id) = valid_file_id(cf.url_decode(raw_id, false)) else {
+                return reply_done(mut m, err_response(404, "not_found", "no such file"))
+            }
+            m.state = State.DownloadLookup { app: app.clone(), disp_q: disp_q.clone(), now }
+            get_file_query(app.id, id)
+        }
+        .CompleteUpload { raw_id } => {
+            let .Some(id) = valid_file_id(cf.url_decode(raw_id, false)) else {
+                return reply_done(mut m, err_response(404, "not_found", "no such file"))
+            }
+            m.state = State.PreLockLookup { after: AfterLock.Complete { app: app.clone(), file_id: id.clone(), now } }
+            get_file_query(app.id, id)
+        }
+        .DeleteFile { raw_id } => {
+            let .Some(id) = valid_file_id(cf.url_decode(raw_id, false)) else {
+                return reply_done(mut m, err_response(404, "not_found", "no such file"))
+            }
+            m.state = State.PreLockLookup { after: AfterLock.Delete { app: app.clone(), file_id: id.clone(), now } }
+            get_file_query(app.id, id)
+        }
+        .Usage { raw_owner } => {
+            let owner = cf.url_decode(raw_owner, false)
+            if !valid_owner(owner.clone()) { return reply_done(mut m, err_response(400, "invalid_request", "invalid owner")) }
+            m.state = State.Usage { app: app.clone() }
+            db_query("SELECT (SELECT COALESCE(SUM(size), 0) FROM files WHERE app_id = ? AND owner = ?) AS bytes, (SELECT COUNT(*) FROM files WHERE app_id = ? AND owner = ? AND status = 'ready') AS files", [
+                int(app.id), text(owner.clone()), int(app.id), text(owner),
+            ])
+        }
+        .DeleteOwner { raw_owner } => {
+            let owner = cf.url_decode(raw_owner, false)
+            if !valid_owner(owner.clone()) { return reply_done(mut m, err_response(400, "invalid_request", "invalid owner")) }
+            m.state = State.OwnerRand { app: app.clone(), owner, now }
+            cf.crypto_random(1u32, 16)
+        }
+    }
+}
+
+fn enter_after_lock(mut m: Machine, token: str, after: AfterLock) -> web.worker.Response {
+    match after {
+        .Complete { app, file_id, now } => {
+            m.state = State.CompleteLookup { app: app.clone(), file_id: file_id.clone(), token: token.clone(), now }
+            get_file_query(app.id, file_id)
+        }
+        .Delete { app, file_id, .. } => {
+            m.state = State.DeleteLookup { app: app.clone(), file_id: file_id.clone(), token: token.clone() }
+            get_file_query(app.id, file_id)
+        }
+    }
+}
+
+fn start_complete_reject(mut m: Machine, file: FileRow, token: str, reason: str) -> web.worker.Response {
+    if m.hooks {
+        m.state = State.CompleteRejectPauseBefore { file: file.clone(), token: token.clone(), reason: reason.clone() }
+        return pause_action("complete.before_reject_delete")
+    }
+    let key = "${file.app_name}/${file.id}"
+    m.state = State.CompleteRejectR2 { file: file.clone(), token: token.clone(), reason: reason.clone() }
+    cf.r2_delete(1u32, "FILES", key)
+}
+
+fn advance_check(mut m: Machine, file: FileRow, token: str, now: i64, reader: Reader) -> web.worker.Response {
+    match check_file_step(file.content_type.clone(), reader.clone()) {
+        .Ok => {
+            if m.hooks {
+                m.state = State.CompletePauseMark { file: file.clone(), token: token.clone(), now }
+                return pause_action("complete.before_mark")
+            }
+            let done_at = iso_us_fixed(now)
+            m.state = State.CompleteMark { file: file.clone(), token: token.clone(), done_at: done_at.clone() }
+            db_run("UPDATE files SET status = 'ready', completed_at = ? WHERE id = ? AND app_id = ? AND status = 'pending'", [
+                text(done_at), text(file.id), int(file.app_id),
+            ])
+        }
+        .Need { idx, offset, length } => {
+            let key = reader.key.clone()
+            m.state = State.CompleteCheck { file: file.clone(), token: token.clone(), now, reader: reader.clone(), need_idx: idx }
+            cf.r2_get_range(1u32, "FILES", key, offset, length)
+        }
+        .Reject { reason } => start_complete_reject(mut m, file, token, reason),
+    }
+}
+
+fn start_owner_claim(mut m: Machine, app: App, owner: str, token: str, now: i64, deleted: i64) -> web.worker.Response {
+    if m.hooks {
+        m.state = State.OwnerPauseLocked { app: app.clone(), owner: owner.clone(), token: token.clone(), now, deleted }
+        return pause_action("owner.locked")
+    }
+    m.state = State.OwnerClaim { app: app.clone(), owner: owner.clone(), token: token.clone(), now, deleted }
+    db_query("INSERT OR REPLACE INTO file_locks (file_id, file_key, token, until, mark_pending) SELECT f.id, a.name || '/' || f.id, ?, ?, 1 FROM files f JOIN apps a ON a.id = f.app_id WHERE f.app_id = ? AND f.owner = ? AND NOT EXISTS (SELECT 1 FROM file_locks l WHERE l.file_id = f.id AND l.until > ?) ORDER BY f.created_at LIMIT ? RETURNING file_key", [
+        text(token), int(now + LOCK_LEASE_US), int(app.id), text(owner), int(now), int(DELETE_BATCH),
+    ])
+}
+
+fn start_sweep_claim(mut m: Machine, now: i64, due: i64, token: str, deleted: i64, planned: i64) -> web.worker.Response {
+    if planned >= due {
+        let o = JObj.new()
+        o.int("swept", deleted)
+        return reply_done(mut m, json_response(200, o.done()))
+    }
+    let cutoff = iso_us_fixed(now - PENDING_TTL_US)
+    m.state = State.SweepClaim { now, due, token: token.clone(), deleted, planned }
+    db_query("/* sweep-claim */ INSERT OR REPLACE INTO file_locks (file_id, file_key, token, until, mark_pending) SELECT f.id, a.name || '/' || f.id, ?, ?, 0 FROM files f JOIN apps a ON a.id = f.app_id WHERE f.status = 'pending' AND f.created_at < ? AND NOT EXISTS (SELECT 1 FROM file_locks l WHERE l.file_id = f.id AND l.until > ?) ORDER BY f.created_at LIMIT ? RETURNING file_key", [
+        text(token), int(now + LOCK_LEASE_US), text(cutoff), int(now), int(DELETE_BATCH),
+    ])
+}
+
+pub fn machine_step(mut m: Machine, req_id: u32, status: u32, body: [u8]) -> web.worker.Response {
+    let _ = req_id
+    let cur = m.state.clone()
+    match cur {
+        .Init { req } => start_route_init(mut m, req),
+        .Done => err_response(500, "internal", "internal error").action(),
+        .Healthz => match cf.parse_rows("DB", status, body) {
+            .Ok(_) => {
+                let o = JObj.new()
+                o.text("status", "ok")
+                reply_done(mut m, json_response(200, o.done()))
+            }
+            .Err(_) => reply_done(mut m, err_response(503, "unavailable", "database unreachable")),
+        },
+        .Auth { route, now } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                if rows.len() != 1 { return reply_done(mut m, err_response(401, "unauthorized", "unknown app key")) }
+                dispatch_authed(mut m, app_from_row(rows[0].clone()), route, now)
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .GetFile { app } => {
+            let _ = app
+            match cf.parse_rows("DB", status, body) {
+                .Ok(rows) => {
+                    if rows.len() != 1 { return reply_done(mut m, err_response(404, "not_found", "no such file")) }
+                    reply_done(mut m, json_response(200, file_json(file_from_row(rows[0].clone()))))
+                }
+                .Err(e) => reply_done(mut m, binding_err_response(e)),
+            }
+        }
+        .Usage { app } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                let bytes: i64 = if rows.len() > 0 { rows[0].int("bytes") } else { 0 }
+                let files: i64 = if rows.len() > 0 { rows[0].int("files") } else { 0 }
+                let o = JObj.new()
+                o.int("bytes", bytes)
+                o.int("files", files)
+                o.int("limit_bytes", app.max_owner_bytes)
+                reply_done(mut m, json_response(200, o.done()))
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .DownloadLookup { app, disp_q, now } => {
+            let _ = app
+            match cf.parse_rows("DB", status, body) {
+                .Ok(rows) => {
+                    if rows.len() != 1 { return reply_done(mut m, err_response(404, "not_found", "no such file")) }
+                    let f = file_from_row(rows[0].clone())
+                    if f.status != "ready" { return reply_done(mut m, err_response(409, "not_ready", "the upload hasn't been completed")) }
+                    let disp = if disp_q == "inline" && inline_type(f.content_type.clone()) { "inline" } else { "attachment" }
+                    let ctype: str = if is_text_type(f.content_type.clone()) { "${f.content_type}; charset=utf-8" } else { f.content_type.clone() }
+                    let disposition = content_disposition(disp, f.filename.clone())
+                    let key = "${f.app_name}/${f.id}"
+                    m.state = State.DownloadPresign { disp, expires: now + DOWNLOAD_TTL_US }
+                    presign_get_call(key, 300, ctype, disposition)
+                }
+                .Err(e) => reply_done(mut m, binding_err_response(e)),
+            }
+        }
+        .DownloadPresign { disp, expires } => match parse_presign_url(status, body) {
+            .Some(url) => {
+                let o = JObj.new()
+                o.text("url", url)
+                o.text("disposition", disp)
+                o.text("expires_at", json_ts_us(expires))
+                reply_done(mut m, json_response(200, o.done()))
+            }
+            .None => reply_done(mut m, err_response(500, "internal", "internal error")),
+        },
+        .CreatePause { app, body: req_json, filename, ctype, now } => {
+            m.state = State.CreateRand { app, body: req_json, filename, ctype, now }
+            cf.crypto_random(1u32, 16)
+        }
+        .CreateRand { app, body: req_json, filename, ctype, now } => {
+            if status != 200 || body.len() < 16 { return reply_done(mut m, err_response(500, "internal", "internal error")) }
+            let id = uuid_from_random(body)
+            let created = iso_us_fixed(now)
+            m.state = State.CreateInsert { app: app.clone(), body: req_json.clone(), filename: filename.clone(), ctype: ctype.clone(), id: id.clone(), now, created: created.clone() }
+            db_run("INSERT INTO files (id, app_id, owner, filename, content_type, size, status, created_at) SELECT ?, ?, ?, ?, ?, ?, 'pending', ? WHERE (SELECT COALESCE(SUM(size), 0) FROM files WHERE app_id = ? AND owner = ?) + ? <= ?", [
+                text(id), int(app.id), text(req_json.owner.clone()), text(filename),
+                text(ctype), int(req_json.size), text(created),
+                int(app.id), text(req_json.owner), int(req_json.size), int(app.max_owner_bytes),
+            ])
+        }
+        .CreateInsert { app, body: req_json, filename, ctype, id, now, created } => match cf.parse_run("DB", status, body) {
+            .Ok(ins) => {
+                if ins.changes == 0 {
+                    return reply_done(mut m, err_response(409, "quota_exceeded", "this owner's storage is limited to ${app.max_owner_bytes} bytes"))
+                }
+                if req_json.size == 0 {
+                    m.state = State.CreateRollback { reply: err_response(500, "internal", "internal error") }
+                    return db_run("DELETE FROM files WHERE id = ?", [text(id)])
+                }
+                let f = FileRow {
+                    id: id.clone(), app_id: app.id, app_name: app.name.clone(), owner: req_json.owner,
+                    filename, content_type: ctype.clone(), size: req_json.size, status: "pending",
+                    created_at: created, completed_at: "",
+                }
+                let key = "${app.name}/${id}"
+                m.state = State.CreatePresign { file: f, ctype: ctype.clone(), expires: now + UPLOAD_TTL_US }
+                presign_put_call(key, ctype, req_json.size, 900)
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .CreatePresign { file, ctype, expires } => match parse_presign_url(status, body) {
+            .Some(upload_url) => {
+                let headers = JObj.new()
+                headers.text("Content-Type", ctype)
+                let o = JObj.new()
+                o.raw("file", file_json(file))
+                o.text("upload_url", upload_url)
+                o.text("upload_method", "PUT")
+                o.raw("upload_headers", headers.done())
+                o.text("expires_at", json_ts_us(expires))
+                reply_done(mut m, json_response(201, o.done()))
+            }
+            .None => {
+                m.state = State.CreateRollback { reply: err_response(500, "internal", "internal error") }
+                db_run("DELETE FROM files WHERE id = ?", [text(file.id)])
+            }
+        },
+        .CreateRollback { reply } => reply_done(mut m, reply),
+        // --- Lock acquisition ---
+        .PreLockLookup { after } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                if rows.len() != 1 { return reply_done(mut m, err_response(404, "not_found", "no such file")) }
+                let fid = rows[0].text("id")
+                let now = match after { .Complete { now, .. } => now, .Delete { now, .. } => now }
+                m.state = State.LockRand { file_id: fid, now, after }
+                cf.crypto_random(1u32, 16)
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .LockRand { file_id, now, after } => {
+            if status != 200 || body.len() < 16 { return reply_done(mut m, err_response(500, "internal", "internal error")) }
+            let token = uuid_from_random(body)
+            m.state = State.LockExpire { file_id: file_id.clone(), token, now, attempt: 0, after }
+            db_run("DELETE FROM file_locks WHERE file_id = ? AND until <= ?", [text(file_id), int(now)])
+        }
+        .LockExpire { file_id, token, now, attempt, after } => match cf.parse_run("DB", status, body) {
+            .Ok(_) => {
+                m.state = State.LockInsert { file_id: file_id.clone(), token: token.clone(), now, attempt, after }
+                db_run("INSERT OR IGNORE INTO file_locks (file_id, file_key, token, until, mark_pending) VALUES (?, '', ?, ?, 0)", [
+                    text(file_id), text(token), int(now + LOCK_LEASE_US),
+                ])
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .LockInsert { file_id, token, now, attempt, after } => match cf.parse_run("DB", status, body) {
+            .Ok(ins) => {
+                if ins.changes == 1 { return enter_after_lock(mut m, token, after) }
+                if attempt + 1 >= 500 { return reply_done(mut m, err_response(500, "internal", "internal error")) }
+                m.state = State.LockWait { file_id, token, now, attempt: attempt + 1, after }
+                cf.wait_ms(1u32, 20)
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .LockWait { file_id, token, now, attempt, after } => {
+            m.state = State.LockExpire { file_id: file_id.clone(), token, now, attempt, after }
+            db_run("DELETE FROM file_locks WHERE file_id = ? AND until <= ?", [text(file_id), int(now)])
+        }
+        .ReleaseLock { file_id, token, reply } => {
+            let _ = (file_id, token)
+            reply_done(mut m, reply)
+        }
+        // --- Complete ---
+        .CompleteLookup { app, file_id, token, now } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                if rows.len() != 1 { return start_release_lock(mut m, file_id, token, err_response(404, "not_found", "no such file")) }
+                let f = file_from_row(rows[0].clone())
+                if f.status == "ready" { return start_release_lock(mut m, f.id.clone(), token, json_response(200, file_json(f))) }
+                if m.hooks {
+                    m.state = State.CompletePauseLocked { file: f, token, now }
+                    return pause_action("complete.locked")
+                }
+                let key = "${f.app_name}/${f.id}"
+                m.state = State.CompleteHead { file: f, token, now }
+                cf.r2_head(1u32, "FILES", key)
+            }
+            .Err(e) => start_release_lock(mut m, file_id, token, binding_err_response(e)),
+        },
+        .CompletePauseLocked { file, token, now } => {
+            let key = "${file.app_name}/${file.id}"
+            m.state = State.CompleteHead { file, token, now }
+            cf.r2_head(1u32, "FILES", key)
+        }
+        .CompleteHead { file, token, now } => match cf.parse_r2_head("FILES", status, body) {
+            .Ok(.None) => start_release_lock(mut m, file.id, token, err_response(409, "upload_missing", "nothing has been uploaded to this file yet")),
+            .Ok(.Some(info)) => {
+                if info.size != file.size.to_u64() {
+                    return start_complete_reject(mut m, file, token, "uploaded ${info.size} bytes, declared ${file.size}")
+                }
+                let norm = normalize_type(info.content_type.clone())
+                if norm != file.content_type {
+                    return start_complete_reject(mut m, file, token, "uploaded as ${quoted(norm)}, declared ${quoted(file.content_type.clone())}")
+                }
+                let reader = Reader.new("${file.app_name}/${file.id}", file.size.to_u64())
+                advance_check(mut m, file, token, now, reader)
+            }
+            .Err(e) => start_release_lock(mut m, file.id, token, binding_err_response(e)),
+        },
+        .CompleteCheck { file, token, now, reader, need_idx } => match cf.parse_r2_range("FILES", status, body) {
+            .Ok(.Some(bytes)) => {
+                let r = reader
+                r.put_block(need_idx, bytes)
+                advance_check(mut m, file, token, now, r)
+            }
+            .Ok(.None) => start_release_lock(mut m, file.id, token, err_response(500, "internal", "internal error")),
+            .Err(e) => start_release_lock(mut m, file.id, token, binding_err_response(e)),
+        },
+        .CompleteRejectPauseBefore { file, token, reason } => {
+            let key = "${file.app_name}/${file.id}"
+            m.state = State.CompleteRejectR2 { file, token, reason }
+            cf.r2_delete(1u32, "FILES", key)
+        }
+        .CompleteRejectR2 { file, token, reason } => match cf.parse_ok("FILES", status, body) {
+            .Ok(()) => {
+                if m.hooks {
+                    m.state = State.CompleteRejectPauseAfter { file, token, reason }
+                    return pause_action("complete.after_reject_delete")
+                }
+                m.state = State.CompleteRejectDb { file: file.clone(), token, reason }
+                db_run("DELETE FROM files WHERE id = ? AND app_id = ?", [text(file.id), int(file.app_id)])
+            }
+            .Err(e) => start_release_lock(mut m, file.id, token, binding_err_response(e)),
+        },
+        .CompleteRejectPauseAfter { file, token, reason } => {
+            m.state = State.CompleteRejectDb { file: file.clone(), token, reason }
+            db_run("DELETE FROM files WHERE id = ? AND app_id = ?", [text(file.id), int(file.app_id)])
+        }
+        .CompleteRejectDb { file, token, reason } => match cf.parse_run("DB", status, body) {
+            .Ok(_) => start_release_lock(mut m, file.id, token, err_response(422, "upload_rejected", "the upload was deleted: ${reason}")),
+            .Err(e) => start_release_lock(mut m, file.id, token, binding_err_response(e)),
+        },
+        .CompletePauseMark { file, token, now } => {
+            let done_at = iso_us_fixed(now)
+            m.state = State.CompleteMark { file: file.clone(), token, done_at: done_at.clone() }
+            db_run("UPDATE files SET status = 'ready', completed_at = ? WHERE id = ? AND app_id = ? AND status = 'pending'", [
+                text(done_at), text(file.id), int(file.app_id),
+            ])
+        }
+        .CompleteMark { file, token, done_at } => match cf.parse_run("DB", status, body) {
+            .Ok(upd) => {
+                if upd.changes == 0 {
+                    m.state = State.CompleteMarkReload { file_id: file.id.clone(), token }
+                    return get_file_query(file.app_id, file.id)
+                }
+                let ready = FileRow {
+                    id: file.id.clone(), app_id: file.app_id, app_name: file.app_name, owner: file.owner,
+                    filename: file.filename, content_type: file.content_type, size: file.size,
+                    status: "ready", created_at: file.created_at, completed_at: done_at,
+                }
+                start_release_lock(mut m, file.id, token, json_response(200, file_json(ready)))
+            }
+            .Err(e) => start_release_lock(mut m, file.id, token, binding_err_response(e)),
+        },
+        .CompleteMarkReload { file_id, token } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                if rows.len() == 1 {
+                    start_release_lock(mut m, file_id, token, json_response(200, file_json(file_from_row(rows[0].clone()))))
+                } else {
+                    start_release_lock(mut m, file_id, token, err_response(404, "not_found", "no such file"))
+                }
+            }
+            .Err(e) => start_release_lock(mut m, file_id, token, binding_err_response(e)),
+        },
+        // --- Delete single file ---
+        .DeleteLookup { app, file_id, token } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                if rows.len() != 1 { return start_release_lock(mut m, file_id, token, err_response(404, "not_found", "no such file")) }
+                let f = file_from_row(rows[0].clone())
+                if m.hooks {
+                    m.state = State.DeletePauseLocked { file: f, token }
+                    return pause_action("delete.locked")
+                }
+                m.state = State.DeleteMark { file: f.clone(), token }
+                db_run("UPDATE files SET status = 'pending' WHERE id = ? AND app_id = ?", [text(f.id), int(app.id)])
+            }
+            .Err(e) => start_release_lock(mut m, file_id, token, binding_err_response(e)),
+        },
+        .DeletePauseLocked { file, token } => {
+            m.state = State.DeleteMark { file: file.clone(), token }
+            db_run("UPDATE files SET status = 'pending' WHERE id = ? AND app_id = ?", [text(file.id), int(file.app_id)])
+        }
+        .DeleteMark { file, token } => match cf.parse_run("DB", status, body) {
+            .Ok(mark) => {
+                if mark.changes != 1 { return start_release_lock(mut m, file.id, token, err_response(404, "not_found", "no such file")) }
+                let key = "${file.app_name}/${file.id}"
+                m.state = State.DeleteR2 { file, token }
+                cf.r2_delete(1u32, "FILES", key)
+            }
+            .Err(e) => start_release_lock(mut m, file.id, token, binding_err_response(e)),
+        },
+        .DeleteR2 { file, token } => match cf.parse_ok("FILES", status, body) {
+            .Ok(()) => {
+                if m.hooks {
+                    m.state = State.DeletePauseAfterObj { file, token }
+                    return pause_action("delete.after_object")
+                }
+                m.state = State.DeleteDb { file_id: file.id.clone(), token }
+                db_query("DELETE FROM files WHERE id = ? AND app_id = ? RETURNING id", [text(file.id), int(file.app_id)])
+            }
+            .Err(e) => {
+                m.state = State.DeleteRestore { file_id: file.id.clone(), token, reply: binding_err_response(e) }
+                db_run("INSERT OR REPLACE INTO files (id, app_id, owner, filename, content_type, size, status, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))", [
+                    text(file.id), int(file.app_id), text(file.owner), text(file.filename),
+                    text(file.content_type), int(file.size), text(file.status), text(file.created_at), text(file.completed_at),
+                ])
+            }
+        },
+        .DeleteRestore { file_id, token, reply } => start_release_lock(mut m, file_id, token, reply),
+        .DeletePauseAfterObj { file, token } => {
+            m.state = State.DeleteDb { file_id: file.id.clone(), token }
+            db_query("DELETE FROM files WHERE id = ? AND app_id = ? RETURNING id", [text(file.id), int(file.app_id)])
+        }
+        .DeleteDb { file_id, token } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                let res = if rows.len() == 1 { no_content() } else { err_response(404, "not_found", "no such file") }
+                start_release_lock(mut m, file_id, token, res)
+            }
+            .Err(e) => start_release_lock(mut m, file_id, token, binding_err_response(e)),
+        },
+        // --- Delete owner ---
+        .OwnerRand { app, owner, now } => {
+            if status != 200 || body.len() < 16 { return reply_done(mut m, err_response(500, "internal", "internal error")) }
+            let token = uuid_from_random(body)
+            start_owner_claim(mut m, app, owner, token, now, 0)
+        }
+        .OwnerPauseLocked { app, owner, token, now, deleted } => {
+            m.state = State.OwnerClaim { app: app.clone(), owner: owner.clone(), token: token.clone(), now, deleted }
+            db_query("INSERT OR REPLACE INTO file_locks (file_id, file_key, token, until, mark_pending) SELECT f.id, a.name || '/' || f.id, ?, ?, 1 FROM files f JOIN apps a ON a.id = f.app_id WHERE f.app_id = ? AND f.owner = ? AND NOT EXISTS (SELECT 1 FROM file_locks l WHERE l.file_id = f.id AND l.until > ?) ORDER BY f.created_at LIMIT ? RETURNING file_key", [
+                text(token), int(now + LOCK_LEASE_US), int(app.id), text(owner), int(now), int(DELETE_BATCH),
+            ])
+        }
+        .OwnerClaim { app, owner, token, now, deleted } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                let keys: Vec<str> = []
+                for r in rows { let k = r.text("file_key"); if k.len() > 0 { keys.push(k) } }
+                if keys.len() == 0 {
+                    let o = JObj.new()
+                    o.int("deleted", deleted)
+                    return reply_done(mut m, json_response(200, o.done()))
+                }
+                let n_batch = keys.len().to_i64()
+                m.state = State.OwnerDeleteR2 { app, owner, token, now, deleted, n_batch }
+                cf.r2_delete_many(1u32, "FILES", keys)
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .OwnerDeleteR2 { app, owner, token, now, deleted, n_batch } => match cf.parse_ok("FILES", status, body) {
+            .Ok(()) => {
+                if m.hooks {
+                    m.state = State.OwnerPauseAfterObj { app, owner, token, now, deleted, n_batch }
+                    return pause_action("owner.after_object")
+                }
+                m.state = State.OwnerDeleteDb { app, owner, token: token.clone(), now, deleted, n_batch }
+                db_query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id", [text(token)])
+            }
+            .Err(e) => start_unlock_token(mut m, token, binding_err_response(e)),
+        },
+        .OwnerPauseAfterObj { app, owner, token, now, deleted, n_batch } => {
+            m.state = State.OwnerDeleteDb { app, owner, token: token.clone(), now, deleted, n_batch }
+            db_query("DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id", [text(token)])
+        }
+        .OwnerDeleteDb { app, owner, token, now, deleted, n_batch } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                if rows.len().to_i64() != n_batch {
+                    return start_unlock_token(mut m, token, err_response(500, "internal", "internal error"))
+                }
+                start_owner_claim(mut m, app, owner, token, now, deleted + n_batch)
+            }
+            .Err(e) => start_unlock_token(mut m, token, binding_err_response(e)),
+        },
+        .UnlockToken { token, reply } => {
+            let _ = token
+            reply_done(mut m, reply)
+        }
+        // --- Sweep ---
+        .SweepAuth { got, now } => {
+            if status != 200 || body.len() == 0 { return reply_done(mut m, err_response(404, "not_found", "no such endpoint")) }
+            let want = std.text.from_utf8_lossy(body)
+            let a = sha256_bytes(std.bytes.of_str(got))
+            let b = sha256_bytes(std.bytes.of_str(want))
+            if !ct_equal(a.view_of(), b.view_of()) { return reply_done(mut m, err_response(404, "not_found", "no such endpoint")) }
+            m.state = State.SweepDue { now }
+            db_query("/* sweep-due */ SELECT (SELECT COUNT(*) FROM move_guard WHERE id = 1 AND closed_at IS NULL) AS opened, (SELECT COUNT(*) FROM files WHERE status = 'pending' AND created_at < ?) AS due", [text(iso_us_fixed(now - PENDING_TTL_US))])
+        }
+        .SweepDue { now } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                if rows.len() != 1 { return reply_done(mut m, err_response(500, "internal", "internal error")) }
+                let opened = rows[0].int("opened")
+                let due = rows[0].int("due")
+                if opened <= 0 {
+                    let o = JObj.new(); o.int("swept", 0)
+                    return reply_done(mut m, json_response(200, o.done()))
+                }
+                if due < 0 { return reply_done(mut m, err_response(500, "internal", "internal error")) }
+                if due == 0 {
+                    let o = JObj.new(); o.int("swept", 0)
+                    return reply_done(mut m, json_response(200, o.done()))
+                }
+                m.state = State.SweepRand { now, due }
+                cf.crypto_random(1u32, 16)
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .SweepRand { now, due } => {
+            if status != 200 || body.len() < 16 { return reply_done(mut m, err_response(500, "internal", "internal error")) }
+            let token = uuid_from_random(body)
+            start_sweep_claim(mut m, now, due, token, 0, 0)
+        }
+        .SweepClaim { now, due, token, deleted, planned } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                let keys: Vec<str> = []
+                for r in rows { let k = r.text("file_key"); if k.len() > 0 { keys.push(k) } }
+                if keys.len() == 0 {
+                    let o = JObj.new(); o.int("swept", deleted)
+                    return reply_done(mut m, json_response(200, o.done()))
+                }
+                let n_batch = keys.len().to_i64()
+                if planned + n_batch > due {
+                    return start_unlock_token(mut m, token, err_response(500, "internal", "internal error"))
+                }
+                for k in keys.clone() {
+                    if !valid_sweep_key(k) { return start_unlock_token(mut m, token, err_response(500, "internal", "internal error")) }
+                }
+                if m.hooks {
+                    m.state = State.SweepPauseLocked { now, due, token, deleted, planned, keys }
+                    return pause_action("sweep.locked")
+                }
+                m.state = State.SweepRecheck { now, due, token: token.clone(), deleted, planned, keys }
+                db_query("/* sweep-recheck */ DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id, app_id, owner, filename, content_type, size, status, created_at, completed_at", [text(token)])
+            }
+            .Err(e) => reply_done(mut m, binding_err_response(e)),
+        },
+        .SweepPauseLocked { now, due, token, deleted, planned, keys } => {
+            m.state = State.SweepRecheck { now, due, token: token.clone(), deleted, planned, keys }
+            db_query("/* sweep-recheck */ DELETE FROM files WHERE id IN (SELECT file_id FROM file_locks WHERE token = ?) RETURNING id, app_id, owner, filename, content_type, size, status, created_at, completed_at", [text(token)])
+        }
+        .SweepRecheck { now, due, token, deleted, planned, keys } => match cf.parse_rows("DB", status, body) {
+            .Ok(rows) => {
+                let cutoff = iso_us_fixed(now - PENDING_TTL_US)
+                if rows.len() != keys.len() {
+                    return start_sweep_restore(mut m, rows, 0, token, true, err_response(500, "internal", "internal error"))
+                }
+                let bad: bool = false
+                for r in rows.clone() {
+                    let rid = r.text("id")
+                    let matched: bool = false
+                    for k in keys.clone() { if k.ends_with("/${rid}") && valid_sweep_key(k) { matched = true } }
+                    if !matched || r.text("status") != "pending" || r.text("created_at") >= cutoff { bad = true }
+                }
+                if bad {
+                    return start_sweep_restore(mut m, rows, 0, token, true, err_response(500, "internal", "internal error"))
+                }
+                let n_batch = keys.len().to_i64()
+                m.state = State.SweepDeleteR2 { now, due, token, deleted, planned, rows, n_batch }
+                cf.r2_delete_many(1u32, "FILES", keys)
+            }
+            .Err(e) => start_unlock_token(mut m, token, binding_err_response(e)),
+        },
+        .SweepDeleteR2 { now, due, token, deleted, planned, rows, n_batch } => match cf.parse_ok("FILES", status, body) {
+            .Ok(()) => {
+                let next_del = deleted + rows.len().to_i64()
+                let next_plan = planned + n_batch
+                if m.hooks {
+                    m.state = State.SweepPauseAfterObj { now, due, token, deleted: next_del, planned: next_plan }
+                    return pause_action("sweep.after_object")
+                }
+                start_sweep_claim(mut m, now, due, token, next_del, next_plan)
+            }
+            .Err(e) => start_sweep_restore(mut m, rows, 0, token, false, binding_err_response(e)),
+        },
+        .SweepPauseAfterObj { now, due, token, deleted, planned } => start_sweep_claim(mut m, now, due, token, deleted, planned),
+        .SweepRestore { rows, idx, token, unlock, reply } => start_sweep_restore(mut m, rows, idx, token, unlock, reply),
+    }
+}

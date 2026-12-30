@@ -1,0 +1,257 @@
+/// Pure request parsing, path cleaning, validation, and presign payload builders.
+namespace vupload
+
+pub const UPLOAD_TTL_US: i64 = 900 * 1000000
+pub const DOWNLOAD_TTL_US: i64 = 300 * 1000000
+pub const PENDING_TTL_US: i64 = 24 * 3600 * 1000000
+pub const LOCK_LEASE_US: i64 = 60 * 1000000
+pub const DELETE_BATCH: i64 = 1000
+
+pub struct UploadReq {
+    pub owner: str = ""
+    pub filename: str = ""
+    pub content_type: str = ""
+    pub size: i64 = 0
+    pub has_size: bool = false
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> { (try std.num.parse_i64(s.clone())).ok() }
+
+pub fn now_of(req: cf.Request) -> i64 {
+    if req.header("x-vupload-now-us") is .Some(v) {
+        if parse_i64_opt(v) is .Some(n) { return n }
+    }
+    if req.header("x-vupload-now") is .Some(v) {
+        if parse_i64_opt(v) is .Some(n) { return n * 1000000 }
+    }
+    0
+}
+
+pub fn valid_file_id(raw: str) -> Option<str> {
+    let t = lower(raw.clone())
+    if t.len() != 36 { return .None }
+    for i in 0..36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (t.byte(i) == '-') { return .None }
+        if !dash && std.enc.hex_nibble(t.byte(i)) is .None { return .None }
+    }
+    .Some(t)
+}
+
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+priv fn hex_digit(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn scan_json_string(s: str, start: u64) -> Result<u64, str> {
+    if start >= s.len() || s.byte(start) != '"' { return .Err("invalid character looking for beginning of value") }
+    let i: u64 = start + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { return .Ok(i + 1) }
+        if c == '\\' {
+            i += 1
+            if i >= s.len() { return .Err("unexpected EOF") }
+        }
+        i += 1
+    }
+    .Err("unexpected EOF")
+}
+
+priv fn scan_json_end(s: str, start: u64) -> Result<u64, str> {
+    let mut_i: u64 = start
+    while mut_i < s.len() && is_ws(s.byte(mut_i)) { mut_i += 1 }
+    if mut_i >= s.len() { return .Err("EOF") }
+    let c = s.byte(mut_i)
+    if c == '"' { return scan_json_string(s, mut_i) }
+    if c == '{' || c == '[' {
+        let depth: i64 = 0
+        while mut_i < s.len() {
+            let ch = s.byte(mut_i)
+            if ch == '"' {
+                match scan_json_string(s, mut_i) {
+                    .Ok(next) => { mut_i = next; continue }
+                    .Err(e) => return .Err(e),
+                }
+            }
+            if ch == '{' || ch == '[' { depth += 1 }
+            if ch == '}' || ch == ']' {
+                depth -= 1
+                if depth == 0 { return .Ok(mut_i + 1) }
+                if depth < 0 { return .Err("invalid character looking for beginning of value") }
+            }
+            mut_i += 1
+        }
+        return .Err("unexpected EOF")
+    }
+    let begin: u64 = mut_i
+    while mut_i < s.len() {
+        let ch = s.byte(mut_i)
+        if is_ws(ch) || ch == ',' || ch == '}' || ch == ']' { break }
+        mut_i += 1
+    }
+    if mut_i == begin { return .Err("invalid character looking for beginning of value") }
+    .Ok(mut_i)
+}
+
+priv fn json_kind(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+pub fn parse_upload_req(raw: str) -> Result<UploadReq, str> {
+    if raw.len() > 16384 { return .Err("invalid JSON body: http: request body too large") }
+    let end: u64 = match scan_json_end(raw, 0) {
+        .Ok(e) => e,
+        .Err("EOF") => return .Err("invalid JSON body: EOF"),
+        .Err("unexpected EOF") => return .Err("invalid JSON body: unexpected EOF"),
+        .Err(_) => return .Err("invalid JSON body: invalid character looking for beginning of value"),
+    }
+    let body = raw[0..end].clone()
+    let v = match parsed(body) {
+        .Some(x) => x,
+        .None => return .Err("invalid JSON body: invalid character looking for beginning of value"),
+    }
+    if v is .Null { return .Ok(UploadReq {}) }
+    let .Object { keys, values } = v else {
+        return .Err("invalid JSON body: json: cannot unmarshal ${json_kind(v)} into Go value of type api.uploadRequest")
+    }
+    let out = UploadReq {}
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let low = lower(key.clone())
+        let val = values[i].clone()
+        if low == "owner" || low == "filename" || low == "content_type" {
+            match val {
+                .Null => {}
+                .Str { value } => {
+                    if low == "owner" { out.owner = value.clone() }
+                    else if low == "filename" { out.filename = value.clone() }
+                    else { out.content_type = value.clone() }
+                }
+                other => return .Err("invalid JSON body: json: cannot unmarshal ${json_kind(other)} into Go struct field uploadRequest.${low} of type string"),
+            }
+        } else if low == "size" {
+            match val {
+                .Null => { out.has_size = false }
+                .Number { value } => {
+                    if parse_i64_opt(value.text.clone()) is .Some(n) {
+                        out.size = n
+                        out.has_size = true
+                    } else {
+                        return .Err("invalid JSON body: json: cannot unmarshal number ${value.text} into Go struct field uploadRequest.size of type int64")
+                    }
+                }
+                other => return .Err("invalid JSON body: json: cannot unmarshal ${json_kind(other)} into Go struct field uploadRequest.size of type int64"),
+            }
+        } else {
+            return .Err("invalid JSON body: json: unknown field ${quoted(key)}")
+        }
+    }
+    .Ok(out)
+}
+
+pub fn has_bad_escape(p: str) -> bool {
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '%' {
+            if i + 2 >= p.len() || !hex_digit(p.byte(i + 1)) || !hex_digit(p.byte(i + 2)) { return true }
+            i += 3
+        } else { i += 1 }
+    }
+    false
+}
+
+pub fn clean_path(p: str) -> str {
+    let trailing = p.ends_with("/")
+    let stack: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." {
+            if stack.len() > 0 { let popped: str = try { stack.pop()? } catch { std.NotFound { .. } => "" }; let _ = popped }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    let out: str = ""
+    for i in 0..stack.len() {
+        out.push("/")
+        out.push(stack[i].clone())
+    }
+    if out.len() == 0 { return "/" }
+    if trailing && out != "/" { out.push("/") }
+    out
+}
+
+pub fn bad_escape_response() -> cf.Response { cf.Response.text(400, "400 Bad Request") }
+
+pub fn clean_redirect(location: str) -> cf.Response {
+    let res = cf.Response.text(307, "<a href=\"${location}\">Temporary Redirect</a>.\n\n")
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res.headers.set("location", location)
+    res
+}
+
+pub fn route_seg(raw: str) -> bool {
+    let d = cf.url_decode(raw, false)
+    d.len() > 0 && d != "/"
+}
+
+pub fn valid_sweep_prefix(app: str) -> bool {
+    if app.len() < 2 || app.len() > 31 { return false }
+    if app == "exports" || app == "_exports" { return false }
+    let c0 = app.byte(0)
+    if c0 < 'a' || c0 > 'z' { return false }
+    for i in 1..app.len() {
+        let c = app.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+pub fn valid_sweep_key(key: str) -> bool {
+    let parts: Vec<str> = key.split("/")
+    if parts.len() != 2 { return false }
+    if !valid_sweep_prefix(parts[0].clone()) { return false }
+    valid_file_id(parts[1].clone()) is .Some(_)
+}
+
+pub fn presign_put_call(key: str, ctype: str, size: i64, ttl: i64) -> web.worker.Response {
+    let o = JObj.new()
+    o.text("key", key)
+    o.text("method", "PUT")
+    o.text("content_type", ctype)
+    o.int("content_length", size)
+    o.int("ttl", ttl)
+    cf.call(1u32, "presign", "sign", [], std.bytes.of_str(o.done()))
+}
+
+pub fn presign_get_call(key: str, ttl: i64, ctype: str, disposition: str) -> web.worker.Response {
+    let o = JObj.new()
+    o.text("key", key)
+    o.text("method", "GET")
+    o.text("response_content_type", ctype)
+    o.text("response_content_disposition", disposition)
+    o.text("response_cache_control", "private, no-store")
+    o.int("ttl", ttl)
+    cf.call(1u32, "presign", "sign", [], std.bytes.of_str(o.done()))
+}
+
+pub fn parse_presign_url(status: u32, body: [u8]) -> Option<str> {
+    if status != 200 { return .None }
+    let v = parsed(std.text.from_utf8_lossy(body)) ?? std.json.Value.Null
+    text_at(v, "url")
+}
+
+pub fn binding_err_response(e: cf.BindingError) -> cf.Response {
+    if e.reason.contains("app is closed") {
+        let res = err_response(503, "unavailable", "vUpload is closed")
+        res.headers.set("retry-after", "60")
+        return res
+    }
+    err_response(500, "internal", "internal error")
+}
