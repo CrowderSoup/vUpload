@@ -2,7 +2,6 @@
 Package {
     name: "vupload"
     deps: [
-        Dep { name: "cf", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "3b16fe75eb7d206226a85fc53cb03ec94b4e5a16", path: "pkg/cf" } }
-        Dep { name: "web", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "3b16fe75eb7d206226a85fc53cb03ec94b4e5a16", path: "pkg/web" } }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "35f0f90ccf02c1cb8af679c9c0a38637caad9256", path: "pkg/web" } }
     ]
 }

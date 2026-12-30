@@ -25,7 +25,6 @@ const manifest = {
 		"d1_limits.js": { type: "esm", contents: sharedLimits },
 		"worker.js": { type: "esm", contents: read("worker.js") },
 		"build/worker.js": { type: "esm", contents: read("build/worker.js") },
-		"build/cloudflare.js": { type: "esm", contents: read("build/cloudflare.js") },
 		"build/blood-worker.js": { type: "esm", contents: read("build/blood-worker.js") },
 		"build/app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(ROOT, "build/app.wasm")) },
 	},

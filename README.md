@@ -1,6 +1,6 @@
 # vUpload
 
-One internal Cloudflare Worker written in Blood with [blood-web](https://github.com/CrowderSoup/blood-web), a D1 database, and a private R2 bucket (`crowdersoup-vupload`) that stores user files for every Crowder Cloud app.
+One internal Cloudflare Worker written in Blood with [blood-web](https://github.com/anomalyco/blood-web), a D1 database, and a private R2 bucket (`crowdersoup-vupload`) that stores user files for every Crowder Cloud app.
 
 Apps never hold storage keys. They call vUpload over a Cloudflare Worker service binding (`VUPLOAD`) for a signed link, and the file goes straight between the device and R2. vUpload signs URLs, checks what arrived, and keeps the records. File bytes never pass through it.
 
@@ -63,7 +63,7 @@ Merging to `main` builds, runs `ci/test.sh`, applies D1 migrations, and deploys 
 
 - `worker.js`: edge glue for SigV4 presigning, R2 range reads/batch deletes, scheduled jobs, heartbeat/GlitchTip reporting
 - `app/`: vUpload in Blood (`app.blood`, `vup_core.blood`, `vup_parse.blood`, `vup_sha256.blood`, `vup_filetype.blood`, `vup_machine.blood`, `vup_util.blood`, `vup_tests.blood`)
-- `packages/worker`: zero-import `blood-web` WASM entry (`vupload_worker`), pulling `cf` and the JS runtime from `blood-web`
+- `packages/worker`: zero-import `blood-web` WASM entry (`vupload_worker`) exporting `bw_worker_call` for `web.worker` v2
 - `migrations/`: D1 SQL migrations applied in name order
 - `admin/apps.mjs`: CLI for managing apps and keys
 - `dev/`: local Miniflare test server (`serve.mjs`), D1 limit wrapper (`d1_limits.mjs`), and check scripts

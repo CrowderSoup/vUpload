@@ -1,8 +1,32 @@
 /// Small pure-Blood helpers for D1 values, JSON, encoding, and UUID formatting.
 namespace vupload
 
-pub fn text(s: str) -> cf.Value { cf.Value.Text { value: s.clone() } }
-pub fn int(n: i64) -> cf.Value { cf.Value.Int { value: n } }
+pub fn text(s: str) -> web.worker.D1Value { .Text(s.clone()) }
+pub fn int(n: i64) -> web.worker.D1Value { .Int(n) }
+
+pub fn str_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+pub fn parse_d1_rows(res: web.worker.D1Result) -> Result<Vec<std.json.Value>, str> {
+    if !res.ok { return .Err(res.error.clone()) }
+    let .Some(.List { items }) = parsed(res.rows_json.clone()) else { return .Err("bad d1 rows json") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Ok(out)
+}
+
+pub fn row_text(r: std.json.Value, key: str) -> str { text_at(r, key) ?? "" }
+pub fn row_int(r: std.json.Value, key: str) -> i64 { int_at(r, key) ?? 0 }
+pub fn row_is_null(r: std.json.Value, key: str) -> bool {
+    match value_at(r, key) {
+        .Some(.Null) => true,
+        .None => true,
+        _ => false,
+    }
+}
 
 pub fn hex(bytes: Vec<u8>) -> str {
     let h: str = ""

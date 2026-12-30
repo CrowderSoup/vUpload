@@ -55,14 +55,15 @@ pub fn JObj.int(mut o: JObj, key: str, value: i64) { o.raw(key, "$value") }
 pub fn JObj.bool(mut o: JObj, key: str, value: bool) { o.raw(key, if value { "true" } else { "false" }) }
 pub fn JObj.done(o: JObj) -> str { "${o.out}}" }
 
-pub fn json_response(status: u16, body: str) -> cf.Response {
-    let res = cf.Response.text(status, "${body}\n")
-    res.headers.set("content-type", "application/json")
-    res.headers.set("cache-control", "no-store")
-    res
+pub fn json_response(status: u16, body: str) -> web.worker.Reply {
+    let hs: Vec<web.worker.Header> = [
+        web.worker.Header.new("content-type", "application/json"),
+        web.worker.Header.new("cache-control", "no-store"),
+    ]
+    web.worker.Reply.Http { status, headers: move hs, body: str_bytes("${body}\n") }
 }
 
-pub fn err_response(status: u16, code: str, message: str) -> cf.Response {
+pub fn err_response(status: u16, code: str, message: str) -> web.worker.Reply {
     let o = JObj.new()
     let e = JObj.new()
     e.text("code", code)
@@ -71,8 +72,8 @@ pub fn err_response(status: u16, code: str, message: str) -> cf.Response {
     json_response(status, o.done())
 }
 
-pub fn no_content() -> cf.Response {
-    cf.Response { status: 204, headers: cf.Headers.new(), body: std.bytes.Bytes.new() }
+pub fn no_content() -> web.worker.Reply {
+    web.worker.Reply.empty(204u16)
 }
 
 fn iso_pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
@@ -173,17 +174,17 @@ pub fn json_ts_stored(s: str) -> str {
     }
 }
 
-pub fn app_from_row(r: cf.Row) -> App {
+pub fn app_from_row(r: std.json.Value) -> App {
     let types: Vec<str> = []
-    let txt = r.text("allowed_types")
+    let txt = row_text(r.clone(), "allowed_types")
     if parsed(txt) is .Some(.List { items }) {
         for i in 0..items.len() {
             if items[i] is .Str { value } { types.push(value.clone()) }
         }
     }
     App {
-        id: r.int("id"), name: r.text("name"), max_file_bytes: r.int("max_file_bytes"),
-        max_owner_bytes: r.int("max_owner_bytes"), allowed_types: types,
+        id: row_int(r.clone(), "id"), name: row_text(r.clone(), "name"), max_file_bytes: row_int(r.clone(), "max_file_bytes"),
+        max_owner_bytes: row_int(r, "max_owner_bytes"), allowed_types: types,
     }
 }
 
@@ -192,12 +193,12 @@ pub fn app_allows(app: App, ctype: str) -> bool {
     false
 }
 
-pub fn file_from_row(r: cf.Row) -> FileRow {
-    let completed: str = if r.is_null("completed_at") { "" } else { r.text("completed_at") }
+pub fn file_from_row(r: std.json.Value) -> FileRow {
+    let completed: str = if row_is_null(r.clone(), "completed_at") { "" } else { row_text(r.clone(), "completed_at") }
     FileRow {
-        id: r.text("id"), app_id: r.int("app_id"), app_name: r.text("app_name"),
-        owner: r.text("owner"), filename: r.text("filename"), content_type: r.text("content_type"),
-        size: r.int("size"), status: r.text("status"), created_at: r.text("created_at"), completed_at: completed,
+        id: row_text(r.clone(), "id"), app_id: row_int(r.clone(), "app_id"), app_name: row_text(r.clone(), "app_name"),
+        owner: row_text(r.clone(), "owner"), filename: row_text(r.clone(), "filename"), content_type: row_text(r.clone(), "content_type"),
+        size: row_int(r.clone(), "size"), status: row_text(r.clone(), "status"), created_at: row_text(r, "created_at"), completed_at: completed,
     }
 }
 
