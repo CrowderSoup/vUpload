@@ -1,0 +1,9 @@
+{
+	"VUPLOAD_WORKER": "vupload",
+	"VUPLOAD_D1_NAME": "vupload",
+	"VUPLOAD_D1_ID": "060e6e23-6511-4801-a41e-a9a6e8ce9843",
+	"VUPLOAD_BUCKET": "crowdersoup-vupload",
+	"VUPLOAD_S3_ENDPOINT": "https://3b3e09d351f0c82fbefcbf1d71075bfe.r2.cloudflarestorage.com",
+	"VUPLOAD_S3_REGION": "auto",
+	"VUPLOAD_WORKERS_DEV": "0"
+}

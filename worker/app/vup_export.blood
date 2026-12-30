@@ -1,0 +1,398 @@
+/// Nightly export in common/backup/FORMAT.md: one consistent D1 snapshot copied in a single
+/// statement, bounded NDJSON pieces under exports/<run>/, read-back verification, latest last,
+/// and the app's own retention (30 days plus the newest three verified runs).
+namespace vupload
+
+@derive(artery.R2) @artery.binding("FILES")
+pub service Files {
+    fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn head(key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
+    fn delete(key: str) fails { artery.BindingError };
+    fn list(opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+}
+
+const EXPORT_ROWS_PAGE: i64 = 100
+const EXPORT_PIECE_BYTES: i64 = 1048576
+
+pub struct ExportPiece {
+    pub ok: bool = false
+    pub key: str = ""
+    pub manifest: str = ""
+    pub err: str = ""
+}
+
+fn export_now_s(now_us: i64) -> str { iso_z(floor_div(now_us, 1000000)) }
+
+fn export_locked(now_us: i64) -> str needs { Db } fails { artery.BindingError } {
+    let opened = Db.query("SELECT COUNT(*) AS n FROM move_guard WHERE id = 1 AND closed_at IS NULL", [])?
+    if opened.len() != 1 { fail artery.BindingError { binding: "export", reason: "move_guard read was odd" } }
+    if opened[0].int("n") != 1 { return "not-open" }
+    let _ = now_us
+    "open"
+}
+
+pub fn vup_export_run(now_us: i64) -> str needs { Db, Files, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    if now_us <= 0 { fail artery.BindingError { binding: "export", reason: "export needs the current time" } }
+    let guard = export_locked(now_us)?
+    if guard != "open" { return "{\"exported\":false,\"reason\":\"not-open\"}" }
+    let uid = vsuite.new_id()?
+    let run = "export-${floor_div(now_us, 1000000)}-${uid[0..8]}"
+    let written: Result<str, artery.BindingError> = try {
+        .Ok(export_write(now_us, run.clone())?)
+    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) }
+    let summary: str = match written {
+        .Ok(s) => s,
+        .Err(e) => {
+            export_cleanup_run(run.clone())
+            fail e
+        },
+    }
+    let pruned: Result<i64, artery.BindingError> = try {
+        .Ok(prune_exports(now_us)?)
+    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) }
+    match pruned {
+        .Ok(n) => {
+            summary.push(",\"retention_deleted\":$n")
+        },
+        .Err(e) => {
+            // The new export is already verified and latest; only retention failed. Report it.
+            fail e
+        },
+    }
+    summary
+}
+
+fn export_write(now_us: i64, run: str) -> str needs { Db, Files, artery.Crypto, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let created_at = export_now_s(now_us)
+    let old_cutoff = export_now_s(now_us - 86400 * 1000000)
+    // Rows from a cut-off export older than a day are cleared when a new one starts.
+    let _ = Db.run("DELETE FROM export_snapshot_rows WHERE run != ? AND (created_at = '' OR created_at < ?)", [vsuite.text(run.clone()), vsuite.text(old_cutoff)])?
+    // One INSERT ... SELECT statement snapshots apps, files and sqlite_sequence together.
+    let _ = Db.run("DELETE FROM export_snapshot_rows WHERE run = ?", [vsuite.text(run.clone())])?
+    let _ = Db.run("INSERT INTO export_snapshot_rows (run, tbl, ord, row_json, created_at) SELECT ?, 'apps', id, json_object('id', id, 'name', name, 'key_hash', key_hash, 'max_file_bytes', max_file_bytes, 'max_owner_bytes', max_owner_bytes, 'allowed_types', json(allowed_types), 'created_at', created_at, 'key_rotated_at', key_rotated_at), ? FROM apps UNION ALL SELECT ?, 'files', rn, json_object('id', id, 'app_id', app_id, 'owner', owner, 'filename', filename, 'content_type', content_type, 'size', size, 'status', status, 'created_at', created_at, 'completed_at', completed_at), ? FROM (SELECT row_number() OVER (ORDER BY created_at, id) AS rn, * FROM files) UNION ALL SELECT ?, 'sequences', 1, json_object('name', 'apps_id_seq', 'last_value', CASE WHEN COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'apps'), 0) > 0 THEN COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'apps'), 0) ELSE 1 END, 'is_called', CASE WHEN COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'apps'), 0) > 0 THEN json('true') ELSE json('false') END), ?", [
+        vsuite.text(run.clone()), vsuite.text(created_at.clone()), vsuite.text(run.clone()), vsuite.text(created_at.clone()), vsuite.text(run.clone()), vsuite.text(created_at.clone()),
+    ])?
+    pause_point("export.snapshot")
+    let prefix = "exports/${run}"
+    let tables: Vec<str> = ["apps", "files", "sequences"]
+    let manifest_parts: Vec<str> = []
+    let total_rows: i64 = 0
+    let total_pieces: i64 = 0
+    for table in tables {
+        let after: i64 = 0
+        let table_rows: i64 = 0
+        let piece = ""
+        let piece_rows: i64 = 0
+        let piece_idx: u64 = 0
+        let piece_parts: Vec<str> = []
+        let seed = std.bytes.of_str("vUpload rows v1\n")
+        let digest: Vec<u8> = artery.sha256_of(seed)?
+        let done = false
+        while !done {
+            let rows = Db.query("SELECT ord, row_json FROM export_snapshot_rows WHERE run = ? AND tbl = ? AND ord > ? ORDER BY ord LIMIT ?", [
+                vsuite.text(run.clone()), vsuite.text(table.clone()), vsuite.int(after), vsuite.int(EXPORT_ROWS_PAGE),
+            ])?
+            if rows.len() == 0 {
+                done = true
+                break
+            }
+            let page_text = ""
+            for r in rows {
+                after = r.int("ord")
+                let line = "${r.text("row_json")}\n"
+                page_text.push(line.clone())
+                if piece.len() > 0 && piece.len().to_i64() + line.len().to_i64() > EXPORT_PIECE_BYTES {
+                    let pr = export_put_piece(prefix.clone(), table.clone(), piece_idx, piece.clone(), piece_rows)?
+                    if !pr.ok { fail artery.BindingError { binding: "export", reason: "piece write ${table} failed: ${pr.err}" } }
+                    total_pieces += 1
+                    piece_parts.push(pr.manifest)
+                    piece = ""
+                    piece_rows = 0
+                    piece_idx += 1
+                }
+                piece.push(line)
+                piece_rows += 1
+                table_rows += 1
+            }
+            let combined: Vec<u8> = []
+            for b in digest { combined.push(b) }
+            for b in std.bytes.of_str(page_text) { combined.push(b) }
+            digest = artery.sha256_of(combined)?
+        }
+        if piece.len() > 0 {
+            let pr = export_put_piece(prefix.clone(), table.clone(), piece_idx, piece.clone(), piece_rows)?
+            if !pr.ok { fail artery.BindingError { binding: "export", reason: "piece write ${table} failed: ${pr.err}" } }
+            total_pieces += 1
+            piece_parts.push(pr.manifest)
+        }
+        let row_digest = vsuite.hex(digest)
+        let t = JObj.new()
+        t.text("table", table.clone())
+        t.int("rows", table_rows)
+        t.text("row_digest", row_digest)
+        t.raw("pieces", "[${std.text.join(piece_parts, ",")}]")
+        manifest_parts.push(t.done())
+        total_rows += table_rows
+    }
+    let _ = Db.run("DELETE FROM export_snapshot_rows WHERE run = ?", [vsuite.text(run.clone())])?
+    let mo = JObj.new()
+    mo.int("version", 2)
+    mo.text("run", run.clone())
+    mo.text("created_at", created_at.clone())
+    mo.int("rows", total_rows)
+    mo.raw("tables", "[${std.text.join(manifest_parts, ",")}]")
+    let manifest = mo.done()
+    let mkey = "${prefix}/manifest.json"
+    let mhash = vsuite.sha256_hex(std.bytes.of_str(manifest.clone()))?
+    let mlen = manifest.len().to_i64()
+    let mput = Files.put(mkey.clone(), std.bytes.of_str(manifest.clone()), "application/json")?
+    let _ = mput
+    let mback_opt = Files.get(mkey.clone())?
+    let .Some(mback) = mback_opt else { fail artery.BindingError { binding: "export", reason: "manifest readback missing" } }
+    if mback.size.to_i64() != mlen || std.text.from_utf8_lossy(mback.body.clone()) != manifest {
+        fail artery.BindingError { binding: "export", reason: "manifest readback mismatch" }
+    }
+    let lo = JObj.new()
+    lo.int("version", 1)
+    lo.text("run", run.clone())
+    lo.text("manifest", mkey.clone())
+    lo.text("manifest_sha256", mhash)
+    lo.text("created_at", created_at)
+    let latest = lo.done()
+    let prev_opt = Files.get("exports/latest.json")?
+    let lput = Files.put("exports/latest.json", std.bytes.of_str(latest.clone()), "application/json")?
+    let _ = lput
+    let lback_opt = Files.get("exports/latest.json")?
+    let lbad = false
+    if lback_opt is .None {
+        lbad = true
+    } else if lback_opt is .Some(lb) {
+        if std.text.from_utf8_lossy(lb.body.clone()) != latest { lbad = true }
+    }
+    if lbad {
+        // Put the previous verified pointer back before failing so latest never points at a bad run.
+        if prev_opt is .Some(prev) {
+            let _ = try { let _ = Files.put("exports/latest.json", prev.body, "application/json")?; true } catch { artery.BindingError { .. } => false }
+        } else {
+            let _ = try { Files.delete("exports/latest.json")?; true } catch { artery.BindingError { .. } => false }
+        }
+        fail artery.BindingError { binding: "export", reason: "latest readback mismatch" }
+    }
+    let out = JObj.new()
+    out.bool("exported", true)
+    out.text("run", run)
+    out.int("rows", total_rows)
+    out.int("pieces", total_pieces)
+    out.text("manifest", mkey)
+    out.text("manifest_sha256", mhash)
+    out.done()
+}
+
+fn export_put_piece(prefix: str, table: str, idx: u64, content: str, rows: i64) -> ExportPiece needs { Files, artery.Crypto } fails { artery.BindingError } {
+    let key = "${prefix}/${table}-${idx}.ndjson"
+    let bytes = std.bytes.of_str(content.clone())
+    let bytes_len = bytes.len().to_i64()
+    let sha = vsuite.sha256_hex(bytes)?
+    let put_ok = try {
+        let info = Files.put(key.clone(), bytes.clone(), "application/x-ndjson")?
+        let _ = info
+        true
+    } catch { artery.BindingError { .. } => false }
+    if !put_ok { return ExportPiece { ok: false, key: key.clone(), manifest: "", err: "piece put failed" } }
+    let got: Result<Option<artery.Object>, str> = try {
+        .Ok(Files.get(key.clone())?)
+    } catch { artery.BindingError { .. } => .Err("piece read failed") }
+    let obj_opt: Option<artery.Object> = match got {
+        .Ok(o) => o,
+        .Err(_) => return ExportPiece { ok: false, key: key.clone(), manifest: "", err: "piece read failed" },
+    }
+    let .Some(obj) = obj_opt else { return ExportPiece { ok: false, key: key.clone(), manifest: "", err: "piece read missing" } }
+    let back = std.text.from_utf8_lossy(obj.body.clone())
+    if obj.size.to_i64() != bytes_len || back != content || vsuite.sha256_hex(std.bytes.of_str(back.clone()))? != sha {
+        return ExportPiece { ok: false, key: key.clone(), manifest: "", err: "piece readback mismatch" }
+    }
+    let p = JObj.new()
+    p.text("key", key.clone())
+    p.int("rows", rows)
+    p.int("bytes", bytes_len)
+    p.text("file_sha256", sha)
+    ExportPiece { ok: true, key: key.clone(), manifest: p.done(), err: "" }
+}
+
+fn export_cleanup_run(run: str) needs { Files, Db } {
+    let keys = export_run_keys(run.clone())
+    for k in keys {
+        let _ = try { Files.delete(k.clone())?; true } catch { artery.BindingError { .. } => false }
+    }
+    let _ = try { let _ = Db.run("DELETE FROM export_snapshot_rows WHERE run = ?", [vsuite.text(run.clone())])?; true } catch { artery.BindingError { .. } => false }
+}
+
+fn count_newlines(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() { if s.byte(i) == 10 { n += 1 } }
+    n
+}
+
+fn export_run_keys(run: str) -> Vec<str> needs { Files } {
+    let out: Vec<str> = []
+    let prefix = "exports/${run}/"
+    let cursor = ""
+    let done = false
+    while !done {
+        let page_opt: Option<artery.R2Page> = try {
+            .Some(Files.list(artery.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?)
+        } catch { artery.BindingError { .. } => .None }
+        let .Some(page) = page_opt else { done = true; break }
+        for o in page.objects { out.push(o.key.clone()) }
+        if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+            cursor = page.cursor.clone()
+        } else { done = true }
+    }
+    out
+}
+
+fn export_verify_run(run: str, manifest_key: str) -> Option<i64> needs { Files, artery.Crypto } {
+    // Returns the run's created_at in microseconds when the manifest and its pieces verify.
+    let mobj_opt: Option<Option<artery.Object>> = try { .Some(Files.get(manifest_key)?) } catch { artery.BindingError { .. } => .None }
+    let mobj = match mobj_opt {
+        .Some(.Some(o)) => o,
+        _ => return .None,
+    }
+    let Some(v) = vsuite.parsed(std.text.from_utf8_lossy(mobj.body.clone())) else { return .None }
+    if vsuite.int_at(v.clone(), "version") != .Some(2) { return .None }
+    if vsuite.text_at(v.clone(), "run") != .Some(run.clone()) { return .None }
+    let Some(created) = vsuite.text_at(v.clone(), "created_at") else { return .None }
+    let Some(tables) = vsuite.list_at(v.clone(), "tables") else { return .None }
+    let total: i64 = 0
+    for t in tables {
+        let Some(trows) = vsuite.int_at(t.clone(), "rows") else { return .None }
+        if trows < 0 { return .None }
+        let Some(pieces) = vsuite.list_at(t.clone(), "pieces") else { return .None }
+        let sum: i64 = 0
+        for p in pieces {
+            let Some(pk) = vsuite.text_at(p.clone(), "key") else { return .None }
+            if !pk.starts_with("exports/${run}/") { return .None }
+            let Some(prol) = vsuite.int_at(p.clone(), "rows") else { return .None }
+            let Some(pbytes) = vsuite.int_at(p.clone(), "bytes") else { return .None }
+            let Some(psha) = vsuite.text_at(p.clone(), "file_sha256") else { return .None }
+            let get_opt: Option<Option<artery.Object>> = try { .Some(Files.get(pk.clone())?) } catch { artery.BindingError { .. } => .None }
+            let pobj = match get_opt {
+                .Some(.Some(o)) => o,
+                _ => return .None,
+            }
+            if pobj.size.to_i64() != pbytes { return .None }
+            let text = std.text.from_utf8_lossy(pobj.body.clone())
+            if count_newlines(text.clone()) != prol { return .None }
+            let sha_opt: Option<str> = try { .Some(vsuite.sha256_hex(pobj.body.clone())?) } catch { artery.BindingError { .. } => .None }
+            if sha_opt != .Some(psha) { return .None }
+            sum += prol
+        }
+        if sum != trows { return .None }
+        total += trows
+    }
+    if vsuite.int_at(v.clone(), "rows") is .Some(rows) {
+        if rows != total { return .None }
+    }
+    let Some(us) = parse_ts_us(created) else { return .None }
+    .Some(us)
+}
+
+fn prune_exports(now_us: i64) -> i64 needs { Files, artery.Crypto } fails { artery.BindingError } {
+    let all_keys: Vec<str> = []
+    let cursor = ""
+    let done = false
+    while !done {
+        let page = Files.list(artery.R2List { prefix: "exports/", cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+        for o in page.objects { all_keys.push(o.key.clone()) }
+        if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+            cursor = page.cursor.clone()
+        } else { done = true }
+    }
+    // Collect run names and keys.
+    let runs: Vec<str> = []
+    let run_keys: Vec<Vec<str>> = []
+    for key in all_keys.clone() {
+        if key == "exports/latest.json" { continue }
+        let rest = key[8..]
+        let slash = rest.find("/") ?? rest.len()
+        if slash >= rest.len() { continue }
+        let run = rest[0..slash]
+        let found: i64 = -1
+        for i in 0..runs.len() { if runs[i] == run { found = i.to_i64() } }
+        if found < 0 {
+            runs.push(run.clone())
+            let nk: Vec<str> = [key.clone()]
+            run_keys.push(nk)
+        } else {
+            run_keys[found.to_u64()].push(key.clone())
+        }
+    }
+    let valid_runs: Vec<str> = []
+    let valid_times: Vec<i64> = []
+    let valid_keys: Vec<Vec<str>> = []
+    let manifest_times: Vec<i64> = []
+    let manifest_keys: Vec<Vec<str>> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let mkey = "exports/${run}/manifest.json"
+        let verified = export_verify_run(run.clone(), mkey.clone())
+        let mt: i64 = if verified is .Some(t) { t } else {
+            // Unverified/partial runs get no newest-three protection, but are still only removed
+            // when their manifest says they are older than the cutoff (or no manifest at all).
+            let mtime: i64 = 0
+            let mget: Option<artery.Object> = try { Files.get(mkey.clone())? } catch { artery.BindingError { .. } => .None }
+            if mget is .Some(mo) {
+                if vsuite.parsed(std.text.from_utf8_lossy(mo.body.clone())) is .Some(mv) {
+                    if vsuite.text_at(mv, "created_at") is .Some(cs) {
+                        if parse_ts_us(cs) is .Some(t) { mtime = t }
+                    }
+                }
+            }
+            mtime
+        }
+        manifest_times.push(mt)
+        manifest_keys.push(run_keys[i].clone())
+        if verified is .Some(t) {
+            valid_runs.push(run.clone())
+            valid_times.push(t)
+            valid_keys.push(run_keys[i].clone())
+        }
+    }
+    let cutoff = now_us - 30 * 86400 * 1000000
+    let keep: Vec<str> = []
+    for i in 0..valid_runs.len() {
+        if valid_times[i] >= cutoff { keep.push(valid_runs[i].clone()) }
+    }
+    // Newest three valid runs by created_at descending, even when older than 30 days.
+    let order: Vec<u64> = []
+    for i in 0..valid_runs.len() { order.push(i) }
+    let i: u64 = 1
+    while i < order.len() {
+        let cur = order[i]
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && valid_times[order[j.to_u64()]] < valid_times[cur] {
+            order[(j + 1).to_u64()] = order[j.to_u64()]
+            j -= 1
+        }
+        order[(j + 1).to_u64()] = cur
+        i += 1
+    }
+    let top: u64 = if valid_runs.len() < 3 { valid_runs.len() } else { 3 }
+    for k in 0..top {
+        let run = valid_runs[order[k]].clone()
+        if !keep.contains(run.clone()) { keep.push(run) }
+    }
+    let deleted: i64 = 0
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if keep.contains(run.clone()) { continue }
+        let mt = manifest_times[i]
+        if mt <= 0 || mt >= cutoff { continue }
+        for key in manifest_keys[i].clone() {
+            let _ = Files.delete(key.clone())?
+            deleted += 1
+        }
+    }
+    deleted
+}

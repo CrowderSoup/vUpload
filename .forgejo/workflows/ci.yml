@@ -3,7 +3,9 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore: ["worker/**", "port/**", "**.md", ".forgejo/workflows/worker.yml"]
   pull_request:
+    paths-ignore: ["worker/**", "port/**", "**.md", ".forgejo/workflows/worker.yml"]
   workflow_dispatch:
 
 env:
@@ -36,73 +38,3 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go test -race -count=1 ./...
-
-  deploy:
-    # After a merge to main, once the tests pass.
-    needs: test
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
-    runs-on: docker
-    env:
-      KAMAL_VERSION: 2.12.0
-      DOCKER_VERSION: 27.5.1
-      BUILDX_VERSION: 0.20.0
-      DROPLET: 64.23.247.60
-      # The job container has no Docker daemon, so the CLI uses the droplet's.
-      # Kamal builds there anyway (builder.remote in config/deploy.yml).
-      DOCKER_HOST: ssh://deploy@64.23.247.60
-      # Read by .kamal/secrets (written below), which Kamal interpolates.
-      KAMAL_REGISTRY_PASSWORD: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      SPACES_ACCESS_KEY_ID: ${{ secrets.SPACES_ACCESS_KEY_ID }}
-      SPACES_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
-      # Optional: each empty one switches its part of internal/telemetry off.
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-      PYROSCOPE_PASSWORD: ${{ secrets.PYROSCOPE_PASSWORD }}
-      HEARTBEAT_SWEEP_URL: ${{ secrets.HEARTBEAT_SWEEP_URL }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Kamal and the Docker CLI
-        run: |
-          case "$(uname -m)" in
-            x86_64) docker_arch=x86_64 buildx_arch=amd64 ;;
-            aarch64) docker_arch=aarch64 buildx_arch=arm64 ;;
-          esac
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends ruby-full openssh-client
-          gem install --no-document kamal -v "$KAMAL_VERSION"
-          curl -fsSL "https://download.docker.com/linux/static/stable/$docker_arch/docker-$DOCKER_VERSION.tgz" \
-            | tar xz -C /usr/local/bin --strip-components=1 docker/docker
-          # buildx from Docker's own package pool, not GitHub releases.
-          curl -fsSL -o /tmp/buildx.deb \
-            "https://download.docker.com/linux/debian/dists/bookworm/pool/stable/$buildx_arch/docker-buildx-plugin_$BUILDX_VERSION-1~debian.12~bookworm_$buildx_arch.deb"
-          dpkg-deb -x /tmp/buildx.deb /
-      - name: Set up SSH to the droplet
-        env:
-          SSH_PRIVATE_KEY: ${{ secrets.CROWDER_CLOUD_SSH_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/crowder-cloud
-          chmod 600 ~/.ssh/crowder-cloud
-          cp ~/.ssh/crowder-cloud ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          # The droplet's host keys, pinned rather than trusted on first use.
-          cat > ~/.ssh/known_hosts <<KEYS
-          $DROPLET ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHWr1ZGPQoOy4esry+LW+nkrpcLEp3F9epnzVmBeqYwl
-          $DROPLET ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBIdEvUZJW2WKjua8lY6SFDgg8ePsbxYl2qlodWW6tR4BE75KXLMBfBFKVGRy5+vnuCbFCDpzlyu/wYXkkW9jqMY=
-          KEYS
-          chmod 644 ~/.ssh/known_hosts
-      - name: Write Kamal secrets
-        run: |
-          cat > .kamal/secrets <<'SECRETS'
-          KAMAL_REGISTRY_PASSWORD=$KAMAL_REGISTRY_PASSWORD
-          DATABASE_URL=$DATABASE_URL
-          SPACES_ACCESS_KEY_ID=$SPACES_ACCESS_KEY_ID
-          SPACES_SECRET_ACCESS_KEY=$SPACES_SECRET_ACCESS_KEY
-          SENTRY_DSN=$SENTRY_DSN
-          PYROSCOPE_PASSWORD=$PYROSCOPE_PASSWORD
-          HEARTBEAT_SWEEP_URL=$HEARTBEAT_SWEEP_URL
-          SECRETS
-      # Migrations run on boot (vupload serve).
-      - name: Deploy
-        run: kamal deploy

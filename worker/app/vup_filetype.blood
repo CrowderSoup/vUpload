@@ -1,0 +1,416 @@
+/// vUpload's content checks, ported from internal/filetype: every stored object must really be
+/// the type the device declared, including bounded ZIP walks for Office/OpenDocument files.
+namespace vupload
+
+const BLOCK: u64 = 65536
+const MAX_PART: u64 = 1048576
+const MAX_CHECK_READS: u64 = 64
+pub const TOO_MANY: str = "object needs too many reads to check"
+
+pub const DOCX: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+pub const XLSX: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+pub const PPTX: str = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+pub const ODT: str = "application/vnd.oasis.opendocument.text"
+pub const ODS: str = "application/vnd.oasis.opendocument.spreadsheet"
+pub const ODP: str = "application/vnd.oasis.opendocument.presentation"
+
+pub struct Reader {
+    pub key: str = ""
+    pub size: u64 = 0
+    pub reads: u64 = 0
+    pub max_reads: u64 = 64
+    pub block_idx: Vec<u64> = []
+    pub block_data: Vec<Vec<u8>> = []
+}
+
+pub struct ZipEntry {
+    pub name: str = ""
+    pub flags: u64 = 0
+    pub method: u64 = 0
+    pub crc: u64 = 0
+    pub comp_size: u64 = 0
+    pub uncomp_size: u64 = 0
+    pub local_offset: u64 = 0
+}
+
+fn mismatch(reason: str) -> str { "content does not match its declared type: ${reason}" }
+
+fn b(data: [u8], i: u64) -> u8 { if i < data.len() { data[i] } else { 0u8 } }
+fn u16le(d: [u8], i: u64) -> u64 { b(d, i).to_u64() + b(d, i + 1).to_u64() * 256 }
+fn u32le(d: [u8], i: u64) -> u64 { u16le(d, i) | (u16le(d, i + 2) << 16) }
+fn u32be(d: [u8], i: u64) -> u64 {
+    (b(d, i).to_u64() << 24) | (b(d, i + 1).to_u64() << 16) | (b(d, i + 2).to_u64() << 8) | b(d, i + 3).to_u64()
+}
+
+fn starts_text(d: [u8], s: str) -> bool {
+    if d.len() < s.len() { return false }
+    let mut_i: u64 = 0
+    while mut_i < s.len() {
+        if d[mut_i] != s.byte(mut_i) { return false }
+        mut_i += 1
+    }
+    true
+}
+
+fn find_text(d: [u8], needle: str, lim: u64) -> bool {
+    let n: u64 = needle.len()
+    let end: u64 = if lim < d.len() { lim } else { d.len() }
+    if n == 0 || end < n { return false }
+    let last: u64 = end - n
+    let mut_i: u64 = 0
+    while mut_i <= last {
+        if starts_text(d[mut_i..mut_i + n], needle) { return true }
+        mut_i += 1
+    }
+    false
+}
+
+fn find_from(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let n: u64 = needle.len()
+    if n == 0 || hay.len() < n { return .None }
+    let last: u64 = hay.len() - n
+    let mut_i: u64 = from
+    while mut_i <= last {
+        if hay[mut_i] == needle[0] {
+            let ok: bool = true
+            let mut_j: u64 = 1
+            while mut_j < n {
+                if hay[mut_i + mut_j] != needle[mut_j] { ok = false; break }
+                mut_j += 1
+            }
+            if ok { return .Some(mut_i) }
+        }
+        mut_i += 1
+    }
+    .None
+}
+
+fn fetch_range(key: str, offset: i64, length: i64) -> Option<Vec<u8>> needs { artery.Fetch } fails { artery.BindingError } {
+    let url = "http://r2.internal/read?key=${vsuite.url_encode(key)}&offset=${offset}&length=${length}"
+    let res = artery.Fetch.send(artery.Request { method: "GET", url: url })?
+    if res.status == 404 { return .None }
+    if res.status != 200 {
+        fail artery.BindingError { binding: "r2", reason: "range read answered ${res.status}" }
+    }
+    .Some(res.body.into_vec())
+}
+
+fn block(mut r: Reader, idx: u64) -> Result<Vec<u8>, str> needs { artery.Fetch } fails { artery.BindingError } {
+    for i in 0..r.block_idx.len() {
+        if r.block_idx[i] == idx { return .Ok(r.block_data[i].clone()) }
+    }
+    if r.reads >= r.max_reads { return .Err(TOO_MANY) }
+    r.reads += 1
+    let off: u64 = idx * BLOCK
+    let remain: u64 = r.size - off
+    let want: u64 = if remain < BLOCK { remain } else { BLOCK }
+    let .Some(bytes) = fetch_range(r.key.clone(), off.to_i64(), want.to_i64())? else {
+        fail artery.BindingError { binding: "r2", reason: "object disappeared while checking" }
+    }
+    r.block_idx.push(idx)
+    r.block_data.push(bytes.clone())
+    .Ok(bytes)
+}
+
+fn read_at(mut r: Reader, offset: u64, n: u64) -> Result<Vec<u8>, str> needs { artery.Fetch } fails { artery.BindingError } {
+    let out: Vec<u8> = []
+    let pos: u64 = offset
+    let mut_pos: u64 = pos
+    while out.len() < n {
+        let idx: u64 = mut_pos / BLOCK
+        let data = match block(mut r, idx)? { .Ok(v) => v, .Err(reason) => return .Err(reason) }
+        let inb: u64 = mut_pos % BLOCK
+        if inb >= data.len() { return .Err("file is shorter than its size (${mut_pos} of ${r.size} bytes)") }
+        let avail: u64 = data.len() - inb
+        let need: u64 = n - out.len()
+        let take: u64 = if avail < need { avail } else { need }
+        let mut_i: u64 = 0
+        while mut_i < take { out.push(data[inb + mut_i]); mut_i += 1 }
+        mut_pos += take
+    }
+    .Ok(out)
+}
+
+fn read_head(mut r: Reader, size: u64, n: u64) -> Result<Vec<u8>, str> needs { artery.Fetch } fails { artery.BindingError } {
+    if n == 0 { return .Ok([]) }
+    match read_at(mut r, 0, n)? {
+        .Ok(bytes) => {
+            if bytes.len() < n { return .Err(mismatch("file is shorter than its size (${bytes.len()} of ${size} bytes)")) }
+            .Ok(bytes)
+        }
+        .Err(reason) => .Err(mismatch(reason)),
+    }
+}
+
+fn read_utf8_slice(d: [u8], from: u64, to: u64) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = from
+    while i < to && i < d.len() { out.push(d[i]); i += 1 }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn is_heif(d: [u8]) -> bool {
+    if d.len() < 12 { return false }
+    if read_utf8_slice(d, 4, 8) != "ftyp" { return false }
+    let box_raw: u64 = u32be(d, 0)
+    let box_len: u64 = if box_raw < 16 || box_raw > d.len() { if d.len() < 64 { d.len() } else { 64 } } else { box_raw }
+    let major: str = read_utf8_slice(d, 8, 12)
+    if is_heif_brand(major) { return true }
+    let mut_i: u64 = 16
+    while mut_i + 4 <= box_len {
+        if is_heif_brand(read_utf8_slice(d, mut_i, mut_i + 4)) { return true }
+        mut_i += 4
+    }
+    false
+}
+
+fn is_heif_brand(s: str) -> bool {
+    s == "heic" || s == "heix" || s == "hevc" || s == "hevx" || s == "heim" || s == "heis" || s == "mif1" || s == "msf1"
+}
+
+fn full_rune_from(tail: [u8]) -> bool {
+    if tail.len() == 0 { return true }
+    let c: u8 = tail[0]
+    let need: u64 = if c >= 0xC2 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF4 { 4 } else { 1 }
+    tail.len() >= need
+}
+
+fn validate_utf8(bytes: [u8]) -> bool {
+    try { std.bytes.validate_utf8(bytes)?; true } catch { std.Malformed { .. } => false }
+}
+
+fn check_text(head: [u8], truncated: bool) -> Result<(), str> {
+    let mut_i: u64 = 0
+    while mut_i < head.len() {
+        if head[mut_i] == 0u8 { return .Err(mismatch("text contains NUL bytes")) }
+        mut_i += 1
+    }
+    let mut_end: u64 = head.len()
+    if truncated && mut_end > 0 {
+        let mut_i: u64 = 1
+        while mut_i <= 3 && mut_i <= mut_end {
+            let pos: u64 = mut_end - mut_i
+            if (head[pos] & 0xC0u8) != 0x80u8 {
+                if !full_rune_from(head[pos..mut_end]) { mut_end = pos }
+                break
+            }
+            mut_i += 1
+        }
+    }
+    if !validate_utf8(head[0..mut_end]) { return .Err(mismatch("text is not UTF-8")) }
+    .Ok(())
+}
+
+fn is_insecure_name(name: str) -> bool {
+    if name.starts_with("/") || name == ".." { return true }
+    if name.contains("../") || name.starts_with("../") { return true }
+    if name.len() >= 2 && name.byte(1) == ':' && ((name.byte(0) >= 'A' && name.byte(0) <= 'Z') || (name.byte(0) >= 'a' && name.byte(0) <= 'z')) { return true }
+    false
+}
+
+fn zip_bad() -> str { mismatch("not a valid document archive (zip: not a valid zip file)") }
+
+fn open_zip(mut r: Reader) -> Result<Vec<ZipEntry>, str> needs { artery.Fetch } fails { artery.BindingError } {
+    let size: u64 = r.size
+    let tail_len: u64 = if size > 65557 { 65557 } else { size }
+    let tail_start: u64 = size - tail_len
+    let tail = match read_at(mut r, tail_start, tail_len)? {
+        .Ok(v) => v,
+        .Err(reason) => {
+            if reason == TOO_MANY { return .Err(TOO_MANY) }
+            return .Err(zip_bad())
+        }
+    }
+    let found: Option<u64> = .None
+    if tail.len() >= 22 {
+        let mut_at: u64 = tail.len() - 22
+        while true {
+            if u32le(tail, mut_at) == 0x06054b50 {
+                let comment: u64 = u16le(tail, mut_at + 20)
+                if mut_at + 22 + comment == tail.len() { found = .Some(mut_at); break }
+            }
+            if mut_at == 0 { break }
+            mut_at -= 1
+        }
+    }
+    let .Some(eocd_rel) = found else { return .Err(zip_bad()) }
+    let eocd: u64 = tail_start + eocd_rel
+    let _ = eocd
+    let disk: u64 = u16le(tail, eocd_rel + 4)
+    let cd_disk: u64 = u16le(tail, eocd_rel + 6)
+    let entries_disk: u64 = u16le(tail, eocd_rel + 8)
+    let entries: u64 = u16le(tail, eocd_rel + 10)
+    let cd_size: u64 = u32le(tail, eocd_rel + 12)
+    let cd_offset: u64 = u32le(tail, eocd_rel + 16)
+    if disk != 0 || cd_disk != 0 || entries_disk != entries { return .Err(zip_bad()) }
+    if entries == 0xffff || cd_size == 0xffffffff || cd_offset == 0xffffffff { return .Err(zip_bad()) }
+    if cd_offset > size || cd_size > size - cd_offset { return .Err(zip_bad()) }
+    let cd = match read_at(mut r, cd_offset, cd_size)? {
+        .Ok(v) => v,
+        .Err(reason) => {
+            if reason == TOO_MANY { return .Err(TOO_MANY) }
+            return .Err(zip_bad())
+        }
+    }
+    let out: Vec<ZipEntry> = []
+    let pos: u64 = 0
+    let mut_pos: u64 = pos
+    let mut_i: u64 = 0
+    while mut_i < entries {
+        if mut_pos + 46 > cd.len() || u32le(cd, mut_pos) != 0x02014b50 { return .Err(zip_bad()) }
+        let flags: u64 = u16le(cd, mut_pos + 8)
+        let method: u64 = u16le(cd, mut_pos + 10)
+        let crc: u64 = u32le(cd, mut_pos + 16)
+        let comp_size: u64 = u32le(cd, mut_pos + 20)
+        let uncomp_size: u64 = u32le(cd, mut_pos + 24)
+        let name_len: u64 = u16le(cd, mut_pos + 28)
+        let extra_len: u64 = u16le(cd, mut_pos + 30)
+        let comment_len: u64 = u16le(cd, mut_pos + 32)
+        let local_offset: u64 = u32le(cd, mut_pos + 42)
+        if mut_pos + 46 + name_len + extra_len + comment_len > cd.len() { return .Err(zip_bad()) }
+        let name: str = read_utf8_slice(cd, mut_pos + 46, mut_pos + 46 + name_len)
+        if is_insecure_name(name.clone()) { return .Err(mismatch("not a valid document archive (zip: insecure file path)")) }
+        out.push(ZipEntry { name: name, flags: flags, method: method, crc: crc, comp_size: comp_size, uncomp_size: uncomp_size, local_offset: local_offset })
+        mut_pos += 46 + name_len + extra_len + comment_len
+        mut_i += 1
+    }
+    .Ok(out)
+}
+
+fn read_part(mut r: Reader, entry: ZipEntry) -> Result<Vec<u8>, str> needs { artery.Fetch } fails { artery.BindingError } {
+    let name: str = entry.name.clone()
+    let lh = match read_at(mut r, entry.local_offset, 30)? {
+        .Ok(v) => v,
+        .Err(reason) => {
+            if reason == TOO_MANY { return .Err(TOO_MANY) }
+            return .Err(mismatch("unreadable ${name} (zip: unexpected EOF)"))
+        }
+    }
+    if u32le(lh, 0) != 0x04034b50 { return .Err(mismatch("unreadable ${name} (zip: not a valid zip file)")) }
+    if (entry.flags & 1) != 0 { return .Err(mismatch("unreadable ${name} (zip: unsupported compression algorithm)")) }
+    let name_len: u64 = u16le(lh, 26)
+    let extra_len: u64 = u16le(lh, 28)
+    let data_off: u64 = entry.local_offset + 30 + name_len + extra_len
+    if data_off > r.size { return .Err(mismatch("unreadable ${name} (zip: unexpected EOF)")) }
+    if entry.method != 0 && entry.method != 8 {
+        return .Err(mismatch("unreadable ${name} (zip: unsupported compression algorithm)"))
+    }
+    let want_comp: u64 = if entry.comp_size > MAX_PART + 1 { MAX_PART + 1 } else { entry.comp_size }
+    if data_off + entry.comp_size > r.size { return .Err(mismatch("unreadable ${name} (zip: unexpected EOF)")) }
+    let comp = match read_at(mut r, data_off, want_comp)? {
+        .Ok(v) => v,
+        .Err(reason) => {
+            if reason == TOO_MANY { return .Err(TOO_MANY) }
+            return .Err(mismatch("unreadable ${name} (zip: unexpected EOF)"))
+        }
+    }
+    let data: Vec<u8> = if entry.method == 0 {
+        if entry.comp_size > MAX_PART { return .Err(mismatch("${name} is too large")) }
+        comp
+    } else {
+        let inflated: Vec<u8> = try { std.compress.deflate.inflate_raw(comp.view_of(), MAX_PART + 1)? } catch {
+            std.compress.deflate.Error.OutputTooLarge => return .Err(mismatch("${name} is too large")),
+            _ => return .Err(mismatch("unreadable ${name} (zip: corrupt deflate stream)")),
+        }
+        if inflated.len() > MAX_PART { return .Err(mismatch("${name} is too large")) }
+        inflated
+    }
+    if data.len() != entry.uncomp_size {
+        return .Err(mismatch("unreadable ${name} (zip: checksum error)"))
+    }
+    if std.hash.crc32_from(0u32, data.view_of()).to_u64() != entry.crc {
+        return .Err(mismatch("unreadable ${name} (zip: checksum error)"))
+    }
+    .Ok(data)
+}
+
+fn check_ooxml(mut r: Reader, main_part: str, main_type: str) -> Result<(), str> needs { artery.Fetch } fails { artery.BindingError } {
+    let entries: Vec<ZipEntry> = match open_zip(mut r)? { .Ok(v) => v, .Err(reason) => return .Err(reason) }
+    let types_idx: i64 = -1
+    let has_main: bool = false
+    let mut_i: u64 = 0
+    while mut_i < entries.len() {
+        let name: str = entries[mut_i].name.clone()
+        let low: str = vsuite.lower(name.clone())
+        if name == "[Content_Types].xml" { types_idx = mut_i.to_i64() }
+        else if name == main_part { has_main = true }
+        else if low.ends_with("vbaproject.bin") || low.ends_with("vbadata.xml") {
+            return .Err(mismatch("document contains macros"))
+        }
+        mut_i += 1
+    }
+    if types_idx < 0 || !has_main { return .Err(mismatch("not an Office document of this type")) }
+    let ti: u64 = types_idx.to_u64()
+    let .Some(entry) = entries.get_cloned(ti) else { return .Err(zip_bad()) }
+    let ct = match read_part(mut r, entry)? { .Ok(v) => v, .Err(reason) => return .Err(reason) }
+    let s = vsuite.lower(std.text.from_utf8_lossy(ct.view_of()))
+    if s.contains("macroenabled") || s.contains("vbaproject") { return .Err(mismatch("document contains macros")) }
+    if !s.contains(main_type) { return .Err(mismatch("not an Office document of this type")) }
+    .Ok(())
+}
+
+fn check_odf(mut r: Reader, t: str) -> Result<(), str> needs { artery.Fetch } fails { artery.BindingError } {
+    let entries: Vec<ZipEntry> = match open_zip(mut r)? { .Ok(v) => v, .Err(reason) => return .Err(reason) }
+    let mt_idx: i64 = -1
+    let mut_i: u64 = 0
+    while mut_i < entries.len() {
+        let name: str = entries[mut_i].name.clone()
+        if name == "mimetype" { mt_idx = mut_i.to_i64() }
+        if name.starts_with("Basic/") || name.starts_with("Scripts/") { return .Err(mismatch("document contains macros")) }
+        mut_i += 1
+    }
+    if mt_idx < 0 { return .Err(mismatch("not an OpenDocument file")) }
+    let mi: u64 = mt_idx.to_u64()
+    let .Some(entry) = entries.get_cloned(mi) else { return .Err(zip_bad()) }
+    let b = match read_part(mut r, entry)? { .Ok(v) => v, .Err(reason) => return .Err(reason) }
+    let s = vsuite.trim(std.text.from_utf8_lossy(b.view_of()))
+    if s != t { return .Err(mismatch("not an OpenDocument file of this type")) }
+    .Ok(())
+}
+
+/// Verifies the object's bytes are declared type `t`; Ok(()) or Err(reason for 422).
+pub fn check_file(t: str, key: str, size: i64) -> Result<(), str> needs { artery.Fetch } fails { artery.BindingError } {
+    let reader = Reader { key: key.clone(), size: size.to_u64(), reads: 0, max_reads: MAX_CHECK_READS, block_idx: [], block_data: [] }
+    if t == DOCX { return check_ooxml(mut reader, "word/document.xml", "wordprocessingml.document.main+xml")? }
+    if t == XLSX { return check_ooxml(mut reader, "xl/workbook.xml", "spreadsheetml.sheet.main+xml")? }
+    if t == PPTX { return check_ooxml(mut reader, "ppt/presentation.xml", "presentationml.presentation.main+xml")? }
+    if t == ODT || t == ODS || t == ODP { return check_odf(mut reader, t)? }
+    let head_n: u64 = if reader.size < 65536 { reader.size } else { 65536 }
+    let head = match read_head(mut reader, reader.size, head_n)? {
+        .Ok(v) => v,
+        .Err(reason) => return .Err(reason),
+    }
+    if t == "image/png" {
+        if !(head.len() >= 8 && head[0] == 0x89u8 && head[1] == 0x50u8 && head[2] == 0x4Eu8 && head[3] == 0x47u8 && head[4] == 0x0Du8 && head[5] == 0x0Au8 && head[6] == 0x1Au8 && head[7] == 0x0Au8) { return .Err(mismatch("not a PNG")) }
+        return .Ok(())
+    }
+    if t == "image/jpeg" {
+        if !(head.len() >= 3 && head[0] == 0xFFu8 && head[1] == 0xD8u8 && head[2] == 0xFFu8) { return .Err(mismatch("not a JPEG")) }
+        return .Ok(())
+    }
+    if t == "image/gif" {
+        let h = head.view_of()
+        if !(starts_text(h, "GIF87a") || starts_text(h, "GIF89a")) { return .Err(mismatch("not a GIF")) }
+        return .Ok(())
+    }
+    if t == "image/webp" {
+        if !(head.len() >= 12 && starts_text(head, "RIFF") && starts_text(head[8..12], "WEBP")) {
+            return .Err(mismatch("not a WebP image"))
+        }
+        return .Ok(())
+    }
+    if t == "image/heic" || t == "image/heif" {
+        if !is_heif(head.view_of()) { return .Err(mismatch("not a HEIC/HEIF image")) }
+        return .Ok(())
+    }
+    if t == "application/pdf" {
+        let lim: u64 = if head.len() < 1024 { head.len() } else { 1024 }
+        if !find_text(head, "%PDF-", lim) { return .Err(mismatch("not a PDF")) }
+        return .Ok(())
+    }
+    if t == "text/plain" || t == "text/markdown" || t == "text/csv" {
+        let truncated: bool = reader.size > head.len()
+        return check_text(head.view_of(), truncated)
+    }
+    .Err(mismatch("vUpload can't check ${t}"))
+}
