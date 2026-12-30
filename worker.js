@@ -106,6 +106,7 @@ function targetFiles(files) {
 					counters.r2DeleteCalls += 1;
 					counters.r2DeleteKeys += 1;
 					if (String(keyOrKeys).startsWith("exports/") && takeFault("export-delete-error")) throw new Error("forced export delete failure");
+					if (!String(keyOrKeys).startsWith("exports/") && takeFault("delete-many")) throw new Error("forced r2 delete failure");
 				}
 				return target.delete(keyOrKeys);
 			};
@@ -234,25 +235,29 @@ async function presign(payload, env) {
 	return `${url.origin}${url.pathname}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
-const appFetch = createApp({
+const app = createApp({
 	maxSteps: 4096,
-	onCall: async (action, env) => {
-		if (action.target === "presign") {
-			try {
-				const url = await presign(JSON.parse(dec.decode(action.body) || "{}"), env);
-				return { status: 200, body: enc.encode(JSON.stringify({ url })) };
-			} catch (e) {
-				return { status: 500, body: enc.encode(String(e?.message ?? e)) };
-			}
-		}
-		if (action.target === "pause") {
-			const gate = gates.get(action.op);
-			if (!gate || gate.mode !== "hold") return { status: 204, body: new Uint8Array(0) };
+	actions: {
+		async presign(payload, { env }) {
+			const url = await presign(JSON.parse(dec.decode(payload) || "{}"), env);
+			return JSON.stringify({ url });
+		},
+		async pause(payload) {
+			const point = dec.decode(payload);
+			const gate = gates.get(point);
+			if (!gate || gate.mode !== "hold") return new Uint8Array(0);
 			gate.arrived += 1;
-			while (gates.get(action.op) === gate && gate.mode === "hold") await new Promise((resolve) => setTimeout(resolve, 10));
-			return { status: 204, body: new Uint8Array(0) };
-		}
-		return { status: 400, body: enc.encode(`unhandled call ${action.target}.${action.op}`) };
+			while (gates.get(point) === gate && gate.mode === "hold") await new Promise((resolve) => setTimeout(resolve, 10));
+			return new Uint8Array(0);
+		},
+		async r2_range(payload, { env }) {
+			const { key, offset = 0, length = 0 } = JSON.parse(dec.decode(payload) || "{}");
+			const bucket = env?.FILES;
+			if (typeof bucket?.get !== "function") throw new Error("no R2 bucket bound as FILES");
+			const obj = await bucket.get(String(key || ""), length > 0 ? { range: { offset: Number(offset), length: Number(length) } } : undefined);
+			if (!obj) throw new Error("not_found");
+			return new Uint8Array(await obj.arrayBuffer());
+		},
 	},
 });
 
@@ -372,7 +377,7 @@ async function handle(request, env, ctx) {
 	try {
 		const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
 		const appEnv = hooks ? instrumentEnv(env) : env;
-		response = await appFetch(new Request(url, { method: request.method, headers, body }), appEnv, ctx);
+		response = await app.fetch(new Request(url, { method: request.method, headers, body }), appEnv, ctx);
 	} catch (e) {
 		console.error("vupload: request failed:", e?.stack ?? e);
 		return new Response(JSON.stringify({ error: { code: "internal", message: "internal error" } }) + "\n", {
@@ -401,7 +406,7 @@ export default {
 			...(hooks ? { "x-vupload-hooks": "1" } : {}),
 		};
 		try {
-			const res = await appFetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers }), hooks ? instrumentEnv(env) : env, ctx);
+			const res = await app.fetch(new Request("http://vupload.internal/__internal/sweep", { method: "POST", headers }), hooks ? instrumentEnv(env) : env, ctx);
 			if (!res.ok) {
 				let detail = "";
 				try { detail = (await res.text()).slice(0, 200); } catch {}

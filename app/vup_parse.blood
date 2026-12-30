@@ -17,14 +17,14 @@ pub struct UploadReq {
 
 pub fn parse_i64_opt(s: str) -> Option<i64> { (try std.num.parse_i64(s.clone())).ok() }
 
-pub fn now_of(req: cf.Request) -> i64 {
-    if req.header("x-vupload-now-us") is .Some(v) {
+pub fn now_of(ev: web.worker.FetchEvent) -> i64 {
+    if ev.header("x-vupload-now-us") is .Some(v) {
         if parse_i64_opt(v) is .Some(n) { return n }
     }
-    if req.header("x-vupload-now") is .Some(v) {
+    if ev.header("x-vupload-now") is .Some(v) {
         if parse_i64_opt(v) is .Some(n) { return n * 1000000 }
     }
-    0
+    ev.now_ms * 1000
 }
 
 pub fn valid_file_id(raw: str) -> Option<str> {
@@ -187,17 +187,22 @@ pub fn clean_path(p: str) -> str {
     out
 }
 
-pub fn bad_escape_response() -> cf.Response { cf.Response.text(400, "400 Bad Request") }
+pub fn bad_escape_response() -> web.worker.Reply { web.worker.Reply.text(400u16, "400 Bad Request") }
 
-pub fn clean_redirect(location: str) -> cf.Response {
-    let res = cf.Response.text(307, "<a href=\"${location}\">Temporary Redirect</a>.\n\n")
-    res.headers.set("content-type", "text/html; charset=utf-8")
-    res.headers.set("location", location)
-    res
+pub fn clean_redirect(location: str) -> web.worker.Reply {
+    let hs: Vec<web.worker.Header> = [
+        web.worker.Header.new("content-type", "text/html; charset=utf-8"),
+        web.worker.Header.new("location", location.clone()),
+    ]
+    web.worker.Reply.Http {
+        status: 307u16,
+        headers: move hs,
+        body: str_bytes("<a href=\"${location}\">Temporary Redirect</a>.\n\n"),
+    }
 }
 
 pub fn route_seg(raw: str) -> bool {
-    let d = cf.url_decode(raw, false)
+    let d = web.percent_decode(raw, false)
     d.len() > 0 && d != "/"
 }
 
@@ -220,17 +225,17 @@ pub fn valid_sweep_key(key: str) -> bool {
     valid_file_id(parts[1].clone()) is .Some(_)
 }
 
-pub fn presign_put_call(key: str, ctype: str, size: i64, ttl: i64) -> web.worker.Response {
+pub fn presign_put_call(key: str, ctype: str, size: i64, ttl: i64) -> web.worker.Step {
     let o = JObj.new()
     o.text("key", key)
     o.text("method", "PUT")
     o.text("content_type", ctype)
     o.int("content_length", size)
     o.int("ttl", ttl)
-    cf.call(1u32, "presign", "sign", [], std.bytes.of_str(o.done()))
+    web.worker.Step.call(.Custom { name: "presign", payload: str_bytes(o.done()) })
 }
 
-pub fn presign_get_call(key: str, ttl: i64, ctype: str, disposition: str) -> web.worker.Response {
+pub fn presign_get_call(key: str, ttl: i64, ctype: str, disposition: str) -> web.worker.Step {
     let o = JObj.new()
     o.text("key", key)
     o.text("method", "GET")
@@ -238,20 +243,26 @@ pub fn presign_get_call(key: str, ttl: i64, ctype: str, disposition: str) -> web
     o.text("response_content_disposition", disposition)
     o.text("response_cache_control", "private, no-store")
     o.int("ttl", ttl)
-    cf.call(1u32, "presign", "sign", [], std.bytes.of_str(o.done()))
+    web.worker.Step.call(.Custom { name: "presign", payload: str_bytes(o.done()) })
 }
 
-pub fn parse_presign_url(status: u32, body: [u8]) -> Option<str> {
-    if status != 200 { return .None }
+pub fn r2_range_call(key: str, offset: u64, length: u64) -> web.worker.Step {
+    let o = JObj.new()
+    o.text("key", key)
+    o.int("offset", offset.to_i64())
+    o.int("length", length.to_i64())
+    web.worker.Step.call(.Custom { name: "r2_range", payload: str_bytes(o.done()) })
+}
+
+pub fn parse_presign_url(res: Result<Vec<u8>, str>) -> Option<str> {
+    let .Ok(body) = res else { return .None }
     let v = parsed(std.text.from_utf8_lossy(body)) ?? std.json.Value.Null
     text_at(v, "url")
 }
 
-pub fn binding_err_response(e: cf.BindingError) -> cf.Response {
-    if e.reason.contains("app is closed") {
-        let res = err_response(503, "unavailable", "vUpload is closed")
-        res.headers.set("retry-after", "60")
-        return res
+pub fn binding_err_response(reason: str) -> web.worker.Reply {
+    if reason.contains("app is closed") {
+        return err_response(503, "unavailable", "vUpload is closed").with_header("retry-after", "60")
     }
     err_response(500, "internal", "internal error")
 }
