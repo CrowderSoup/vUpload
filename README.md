@@ -1,3 +1,5 @@
+<p><img src="assets/logo.svg" alt="vUpload" width="64"></p>
+
 # vUpload
 
 One small internal service that stores user files for every Crowder Cloud app.
