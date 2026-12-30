@@ -10,7 +10,7 @@ const port = cfg.port;
 const bucket = cfg.bucket;
 const { Miniflare } = await import("file://" + ROOT + "/node_modules/miniflare/dist/src/index.js");
 const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
-const sharedLimits = fs.readFileSync(path.join(ROOT, "../../vSuite-blood/common/dev/d1_limits.mjs"), "utf8");
+const sharedLimits = fs.readFileSync(path.join(ROOT, "dev/d1_limits.mjs"), "utf8");
 const strict = `import app from "./worker.js";
 import { wrapD1Env } from "./d1_limits.js";
 export default {

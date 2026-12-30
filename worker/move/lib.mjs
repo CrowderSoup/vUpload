@@ -2,7 +2,7 @@
 // No production credentials are read or written here; configuration is environment only.
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { checkD1Sql, checkD1Rows } from "../../../vSuite-blood/common/dev/d1_limits.mjs";
+import { checkD1Sql, checkD1Rows } from "../dev/d1_limits.mjs";
 
 export function die(msg) {
 	console.error("move: " + msg);
