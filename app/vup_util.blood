@@ -1,0 +1,73 @@
+/// Small pure-Blood helpers for D1 values, JSON, encoding, and UUID formatting.
+namespace vupload
+
+pub fn text(s: str) -> cf.Value { cf.Value.Text { value: s.clone() } }
+pub fn int(n: i64) -> cf.Value { cf.Value.Int { value: n } }
+
+pub fn hex(bytes: Vec<u8>) -> str {
+    let h: str = ""
+    std.enc.push_hex_in(mut h, bytes, bytes.len(), .Lower)
+    h
+}
+
+pub fn uuid_from_random(raw: [u8]) -> str {
+    let b: Vec<u8> = raw.to_vec()
+    while b.len() < 16 { b.push(0u8) }
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let h = hex(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.into_str_lossy()
+}
+
+pub fn value_at(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let found: Option<std.json.Value> = .None
+    let times: u64 = 0
+    for i in 0..keys.len() { if keys[i] == key { times += 1; found = .Some(values[i].clone()) } }
+    if times == 1 { found } else { .None }
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    if value_at(v, key) is .Some(.Str { value }) { .Some(value.clone()) } else { .None }
+}
+
+pub fn int_at(v: std.json.Value, key: str) -> Option<i64> {
+    if value_at(v, key) is .Some(.Number { value }) { return (try std.num.parse_i64(value.text)).ok() }
+    .None
+}
+
+pub fn list_at(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let .Some(found) = value_at(v, key) else { return .None }
+    let .List { items } = found else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+
+pub fn parsed(s: str) -> Option<std.json.Value> { (try std.json.Value.parse(s)).ok() }
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.into_str_lossy()
+}
+
+pub fn trim(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end {
+        let c = s.byte(start)
+        if c == 32 || c == 9 || c == 10 || c == 13 { start += 1 } else { break }
+    }
+    while end > start {
+        let c = s.byte(end - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 { end -= 1 } else { break }
+    }
+    s[start..end].clone()
+}

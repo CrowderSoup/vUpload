@@ -1,7 +1,0 @@
-namespace vupload
-
-@derive(artery.D1) @artery.binding("DB")
-pub service Db {
-    fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
-    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
-}

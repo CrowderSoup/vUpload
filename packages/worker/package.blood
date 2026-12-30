@@ -1,0 +1,12 @@
+/// vupload_worker: zero-import WASM entry for blood-web's Worker.
+Package {
+    name: "vupload_worker"
+    deps: [
+        Dep { name: "vupload" }
+        Dep { name: "cf", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "3b16fe75eb7d206226a85fc53cb03ec94b4e5a16", path: "pkg/cf" } }
+        Dep { name: "web", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "3b16fe75eb7d206226a85fc53cb03ec94b4e5a16", path: "pkg/web" } }
+    ]
+    ffi: Ffi {
+        symbols: ["bw_http_start", "bw_http_resume", "bw_http_flush", "bw_http_close"]
+    }
+}

@@ -1,0 +1,8 @@
+/// vupload: internal presigned file upload service for Crowder Cloud apps.
+Package {
+    name: "vupload"
+    deps: [
+        Dep { name: "cf", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "3b16fe75eb7d206226a85fc53cb03ec94b4e5a16", path: "pkg/cf" } }
+        Dep { name: "web", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "3b16fe75eb7d206226a85fc53cb03ec94b4e5a16", path: "pkg/web" } }
+    ]
+}

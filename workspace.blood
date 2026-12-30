@@ -1,0 +1,5 @@
+// app/ is vUpload, and packages/worker what the Worker loads.
+Workspace {
+    members: ["app", "packages/worker"]
+    toolchain: "0.0.28"
+}

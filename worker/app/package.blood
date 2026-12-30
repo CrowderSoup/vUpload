@@ -1,4 +1,0 @@
-Package {
-    name: "vupload"
-    deps: [Dep { name: "vsuite" }, Dep { name: "artery" }]
-}
